@@ -1,0 +1,51 @@
+services:
+  # db:
+  #   image: postgres:17
+  #   restart: unless-stopped
+  #   environment:
+  #     - POSTGRES_USER=${POSTGRES_USER}
+  #     - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+  #     - POSTGRES_DB=${POSTGRES_DB}
+  #   volumes:
+  #     - ./db.data:/var/lib/postgresql/data
+  #   networks:
+  #     - data
+
+  app:
+    build: app
+    restart: unless-stopped
+    # command: ["python", "-m" ,"debugpy", "--listen", "0.0.0.0:3000", "-m", "main"]
+    hostname: ${PROJECT_NAME}
+    env_file:
+      - .env
+    environment:
+      # - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db/${POSTGRES_DB}
+      # - DATABASE_URL_SYNC=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db/${POSTGRES_DB}
+      # - DATABASE_URL=sqlite+aiosqlite:///./logs/app.db
+      - DATABASE_URL=postgresql+asyncpg://${NEON_USER}:${NEON_PASSWORD}@${NEON_HOST}/${NEON_DB}
+    volumes:
+      - ./logs:/app/logs
+    networks:
+      - data
+      - traefik-net
+      - mongo-net
+      - gateway-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.${PROJECT_NAME}.entrypoints=web"
+      - "traefik.http.routers.${PROJECT_NAME}.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.${PROJECT_NAME}-secure.entrypoints=websecure"
+      - "traefik.http.routers.${PROJECT_NAME}-secure.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.${PROJECT_NAME}-secure.tls=true"
+      - "traefik.http.routers.${PROJECT_NAME}-secure.tls.certresolver=letsencrypt"
+      - "traefik.http.services.${PROJECT_NAME}.loadbalancer.server.port=8000"
+      - "traefik.docker.network=traefik-net"
+
+networks:
+  data:
+  traefik-net:
+    external: true
+  mongo-net:
+    external: true
+  gateway-net:
+    external: true

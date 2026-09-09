@@ -1,0 +1,199 @@
+"""Business logic for compound proposal processing."""
+
+import logging
+import traceback
+from decimal import Decimal
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from apps.proposal.account_lock import (
+    account_lock_keys,
+    collect_compound_proposal_accounts,
+)
+from apps.proposal.validators import (
+    ParticipantWallet,
+    check_balances_with_running,
+    get_participant_wallets,
+    validate_leg_amounts,
+    validate_participants,
+    validate_wallets,
+)
+from apps.transaction import repository as transaction_repository
+from apps.transaction.models import Transaction, TransactionNote
+from apps.transaction.schemas import TransactionData, TransactionSchema
+from core.exceptions import (
+    CompoundProposalAlreadyProcessedError,
+    CompoundProposalLegsEmptyError,
+)
+from server.db import async_session
+from utils.lock import lock_keys
+
+from .models import CompoundProposal
+from .schemas import CompoundProposalLeg, CompoundProposalStatus
+
+
+async def fail_compound_proposal(
+    proposal: CompoundProposal,
+    message: str | None = None,
+) -> None:
+    """Mark the compound proposal as error and persist the reason."""
+    logging.warning("Error processing compound proposal %s - %s", proposal.uid, message)
+    proposal.status = CompoundProposalStatus.error
+    await proposal.save_report(message or "", emit=False)
+    await proposal.save_and_emit()
+
+
+def _validate_compound_proposal(proposal: CompoundProposal) -> None:
+    """Check the proposal is in a processable state."""
+    if proposal.status != CompoundProposalStatus.init:
+        raise CompoundProposalAlreadyProcessedError(proposal.uid)
+    if not proposal.legs:
+        raise CompoundProposalLegsEmptyError()
+
+
+async def _validate_all_legs(
+    proposal: CompoundProposal,
+) -> list[tuple[CompoundProposalLeg, list[ParticipantWallet]]]:
+    """
+    Validate every leg and return (leg, participant_wallets) pairs.
+
+    Balance checks use running deltas so a later leg may spend funds that
+    were credited by an earlier leg, while still guaranteeing no wallet
+    goes negative at any intermediate step.
+    """
+    all_leg_wallets: list[tuple[CompoundProposalLeg, list[ParticipantWallet]]] = []
+    running_deltas: dict[tuple[str, str], Decimal] = {}
+
+    for leg in proposal.legs:
+        participants_wallets = await get_participant_wallets(
+            leg.participants,
+            proposal.tenant_id,
+            leg.currency,
+        )
+        validate_wallets(proposal.tenant_id, participants_wallets)
+        validate_leg_amounts(leg.amount, participants_wallets)
+        check_balances_with_running(
+            participants_wallets, running_deltas, str(leg.currency)
+        )
+        validate_participants(participants_wallets, proposal.tenant_id)
+
+        for pw in participants_wallets:
+            key = (pw.wallet.uid, str(leg.currency))
+            running_deltas[key] = running_deltas.get(key, Decimal(0)) + pw.amount
+
+        all_leg_wallets.append((leg, participants_wallets))
+
+    return all_leg_wallets
+
+
+async def _write_all_legs(
+    proposal: CompoundProposal,
+    all_leg_wallets: list[tuple[CompoundProposalLeg, list[ParticipantWallet]]],
+    session: AsyncSession,
+) -> None:
+    """Write all leg transactions in a single SQL transaction and release holds."""
+    async with session.begin():
+        meta_data = proposal.meta_data or {}
+        latest_transaction = await Transaction.get_latest_transaction(
+            proposal.tenant_id
+        )
+        previous_chain_hash = latest_transaction.chain_sig if latest_transaction else ""
+        balances: dict[tuple[str, str], Decimal] = {}
+
+        for leg, participants_wallets in all_leg_wallets:
+            for participant in participants_wallets:
+                balance_key = (participant.wallet.uid, leg.currency)
+                current_balance = balances.get(balance_key, participant.total)
+                new_balance = (current_balance + participant.amount).normalize()
+
+                transaction_data = TransactionData(
+                    tenant_id=proposal.tenant_id,
+                    workspace_id=participant.wallet.workspace_id,
+                    meta_data=meta_data,
+                    proposal_id=proposal.uid,
+                    wallet_id=participant.wallet.uid,
+                    amount=participant.amount,
+                    currency=leg.currency,
+                    balance=new_balance,
+                    label=participant.label,
+                    description=proposal.description,
+                )
+                transaction_schema = TransactionSchema(
+                    **transaction_data.model_dump(),
+                    tx_sig=transaction_data.get_tx_sig(),
+                    chain_sig=transaction_data.get_chain_sig(previous_chain_hash),
+                )
+                previous_chain_hash = transaction_schema.chain_sig
+                transaction_repository.add(
+                    session,
+                    Transaction(
+                        **transaction_schema.model_dump(
+                            exclude={"note", "created_at", "updated_at"},
+                        )
+                    ),
+                )
+                balances[balance_key] = new_balance
+
+                if participant.hold:
+                    logging.info(
+                        "release hold amount: %s (compound proposal %s)",
+                        participant.amount,
+                        proposal.uid,
+                    )
+                    await participant.hold.release(-participant.amount)
+
+
+async def _attach_notes(
+    proposal: CompoundProposal,
+    all_leg_wallets: list[tuple[CompoundProposalLeg, list[ParticipantWallet]]],
+) -> None:
+    """Attach proposal.note to every transaction (post-commit, optional)."""
+    last_pw: ParticipantWallet | None = None
+    for _leg, participants_wallets in all_leg_wallets:
+        for pw in participants_wallets:
+            last_pw = pw
+
+    workspace_id = last_pw.wallet.workspace_id if last_pw else proposal.issuer_id
+    for transaction in await proposal.get_transactions():
+        await TransactionNote(
+            tenant_id=proposal.tenant_id,
+            workspace_id=workspace_id,
+            transaction_id=transaction.uid,
+            note=proposal.note,
+        ).save()
+
+
+async def process_compound_proposal(proposal: CompoundProposal) -> None:
+    """
+    Process a compound proposal atomically across all legs.
+
+    All legs are validated first, then all SQL transactions are written inside a
+    single session.begin() block. If anything fails the entire SQL transaction is
+    rolled back so no leg is partially committed.
+    """
+    logging.info("Processing compound proposal %s", proposal.uid)
+    async with async_session() as session:
+        try:
+            _validate_compound_proposal(proposal)
+            async with lock_keys(
+                account_lock_keys(collect_compound_proposal_accounts(proposal))
+            ):
+                proposal.status = CompoundProposalStatus.processing
+                await proposal.save()
+
+                all_leg_wallets = await _validate_all_legs(proposal)
+                await _write_all_legs(proposal, all_leg_wallets, session)
+
+                if proposal.note:
+                    await _attach_notes(proposal, all_leg_wallets)
+
+                proposal.status = CompoundProposalStatus.completed
+                await proposal.save_report(
+                    "CompoundProposal processed successfully", emit=False
+                )
+                await proposal.save()
+
+        except Exception as e:
+            tb = "".join(traceback.format_tb(e.__traceback__))
+            await session.rollback()
+            await fail_compound_proposal(proposal, f"{tb}\n{type(e)}: {e}")
