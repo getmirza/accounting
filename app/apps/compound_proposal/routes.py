@@ -1,8 +1,11 @@
 """Routes for compound proposal endpoints."""
 
-from fastapi import Request
+from fastapi import Request, Response
 from fastapi_mongo_base.errors import BadRequestError
 from fastapi_mongo_base.utils.usso_routes import AbstractTenantUSSORouter
+from pymongo.errors import DuplicateKeyError
+
+from utils.lock import lock_keys
 
 from .models import CompoundProposal
 from .schemas import (
@@ -38,6 +41,7 @@ class CompoundProposalRouter(AbstractTenantUSSORouter):
         self,
         request: Request,
         data: CompoundProposalCreateSchema,
+        response: Response,
     ) -> CompoundProposalSchema:
         """Create a compound proposal and start processing if status is init."""
         if data.status and data.status not in [
@@ -67,12 +71,116 @@ class CompoundProposalRouter(AbstractTenantUSSORouter):
         }
 
         item = CompoundProposal(**data_dict)
-        await item.save()
-
-        if item.status == CompoundProposalStatus.init:
+        created = True
+        if data.idempotency_key:
+            item, created = await self._get_or_create_idempotent_item(
+                item,
+                data,
+                user.tenant_id,
+            )
+            item = await self._process_idempotent_item(
+                item,
+                tenant_id=user.tenant_id,
+                idempotency_key=data.idempotency_key,
+            )
+        else:
+            await item.save()
+        if not data.idempotency_key and item.status == CompoundProposalStatus.init:
             await item.start_processing()
 
+        if not created:
+            response.status_code = 200
         return self.create_response_schema(**item.model_dump())
+
+    async def _get_or_create_idempotent_item(
+        self,
+        item: CompoundProposal,
+        data: CompoundProposalCreateSchema,
+        tenant_id: str,
+    ) -> tuple[CompoundProposal, bool]:
+        """Persist one proposal per tenant and idempotency key."""
+        existing = await self.model.find_one({
+            "tenant_id": tenant_id,
+            "idempotency_key": data.idempotency_key,
+        })
+        if existing:
+            self._validate_idempotent_replay(existing, data)
+            return existing, False
+
+        try:
+            await item.save()
+        except DuplicateKeyError:
+            existing = await self.model.find_one({
+                "tenant_id": tenant_id,
+                "idempotency_key": data.idempotency_key,
+            })
+            if existing is None:
+                raise
+            self._validate_idempotent_replay(existing, data)
+            return existing, False
+        else:
+            return item, True
+
+    async def _process_idempotent_item(
+        self,
+        item: CompoundProposal,
+        *,
+        tenant_id: str,
+        idempotency_key: str,
+    ) -> CompoundProposal:
+        """Serialize retries and recover commits whose final status was lost."""
+        async with lock_keys([
+            f"compound-proposal-idempotency:{tenant_id}:{idempotency_key}",
+        ]):
+            item = await self.model.find_one({
+                "tenant_id": tenant_id,
+                "idempotency_key": idempotency_key,
+            })
+            if item is None:
+                raise RuntimeError("Saved idempotent compound proposal disappeared")
+
+            if item.status == CompoundProposalStatus.processing:
+                # A concurrent caller may observe an active SQL transaction
+                # before its final Mongo status write. Never reset that state
+                # to init merely because the ledger rows are not committed yet.
+                if await item.get_transactions():
+                    item.status = CompoundProposalStatus.completed
+                    await item.save()
+                return item
+
+            if item.status == CompoundProposalStatus.error:
+                item.status = (
+                    CompoundProposalStatus.completed
+                    if await item.get_transactions()
+                    else CompoundProposalStatus.init
+                )
+                await item.save()
+
+            if item.status == CompoundProposalStatus.init:
+                await item.start_processing()
+        return item
+
+    @staticmethod
+    def _validate_idempotent_replay(
+        existing: CompoundProposal,
+        data: CompoundProposalCreateSchema,
+    ) -> None:
+        """Reject reuse of a key for a different transfer request."""
+        if (
+            existing.description != data.description
+            or existing.note != data.note
+            or existing.legs != data.legs
+            or existing.meta_data != data.meta_data
+        ):
+            raise BadRequestError(
+                status_code=409,
+                error_code="idempotency_key_conflict",
+                detail="Idempotency key was already used for a different proposal",
+                message={
+                    "en": "Idempotency key was already used for another proposal.",
+                    "fa": "این کلید قبلاً برای درخواست حسابداری دیگری استفاده شده است.",
+                },
+            )
 
     async def update_item(
         self,

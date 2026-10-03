@@ -48,6 +48,7 @@ class CompoundProposalSchema(TenantUserEntitySchema, TaskMixin):
     note: str | None = None
     status: CompoundProposalStatus = CompoundProposalStatus.init
     legs: list[CompoundProposalLeg]
+    idempotency_key: str | None = None
 
 
 class CompoundProposalCreateSchema(BaseModel):
@@ -58,6 +59,7 @@ class CompoundProposalCreateSchema(BaseModel):
     status: CompoundProposalStatus = CompoundProposalStatus.init
     legs: list[CompoundProposalLeg]
     meta_data: dict | None = None
+    idempotency_key: str | None = None
 
 
 class CompoundProposalUpdateSchema(BaseModel):
