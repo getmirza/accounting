@@ -112,12 +112,13 @@ def mongo_client() -> AsyncGenerator[object]:
 @pytest.fixture(scope="session")
 def mongo_url() -> Generator[str]:
     """Fixture to provide a MongoDB connection URL for testing."""
+    import os
+    import re
+
     configured_test_url = os.getenv("TEST_MONGO_URL")
     if configured_test_url:
         yield configured_test_url
         return
-
-    import re
 
     from testcontainers.core.wait_strategies import LogMessageWaitStrategy
     from testcontainers.mongodb import MongoDbContainer
