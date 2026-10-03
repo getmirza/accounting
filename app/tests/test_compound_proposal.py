@@ -1,5 +1,6 @@
 """Tests for compound proposal atomic multi-currency processing."""
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from decimal import Decimal
@@ -155,6 +156,157 @@ async def test_compound_proposal_success(
     assert wd2.balance[CURRENCY_A].total == Decimal("100")
     assert wd3.balance[CURRENCY_B].total == DEPOSIT_B - Decimal("500000")
     assert wd4.balance[CURRENCY_B].total == Decimal("500000")
+
+
+@pytest.mark.asyncio
+async def test_compound_proposal_idempotency_key_prevents_duplicate_transfers(
+    authenticated_client: httpx.AsyncClient,
+    w3: str,
+    w4: str,
+) -> None:
+    """Replaying one payment settlement returns the same proposal and ledger."""
+    from apps.wallet.schemas import WalletDetailSchema
+
+    sender_before_response = await authenticated_client.get(f"/wallets/{w3}")
+    receiver_before_response = await authenticated_client.get(f"/wallets/{w4}")
+    sender_before = WalletDetailSchema(**sender_before_response.json())
+    receiver_before = WalletDetailSchema(**receiver_before_response.json())
+    sender_balance_before = sender_before.balance[CURRENCY_B].total
+    receiver_balance_before = receiver_before.balance.get(CURRENCY_B)
+    receiver_balance_before_value = (
+        receiver_balance_before.total if receiver_balance_before else Decimal(0)
+    )
+    payload = {
+        "description": "gateway purchase settlement",
+        "idempotency_key": f"shop-purchase:{w3}",
+        "status": "init",
+        "legs": [
+            {
+                "currency": CURRENCY_B,
+                "amount": "50000",
+                "participants": [
+                    {"wallet_id": w3, "amount": "-50000"},
+                    {"wallet_id": w4, "amount": "50000"},
+                ],
+            },
+        ],
+    }
+
+    first, replay = await asyncio.gather(
+        authenticated_client.post("/compound-proposals", json=payload),
+        authenticated_client.post("/compound-proposals", json=payload),
+    )
+
+    assert {first.status_code, replay.status_code} == {200, 201}
+    assert first.json()["uid"] == replay.json()["uid"]
+    assert first.json()["status"] == replay.json()["status"] == "completed"
+
+    from apps.compound_proposal.models import CompoundProposal
+    from apps.compound_proposal.schemas import CompoundProposalStatus
+
+    proposal = await CompoundProposal.find_one({
+        "idempotency_key": payload["idempotency_key"],
+    })
+    assert proposal is not None
+    proposal.status = CompoundProposalStatus.processing
+    await proposal.save()
+    recovered = await authenticated_client.post("/compound-proposals", json=payload)
+    assert recovered.status_code == 200
+    assert recovered.json()["status"] == "completed"
+
+    sender_response = await authenticated_client.get(f"/wallets/{w3}")
+    receiver_response = await authenticated_client.get(f"/wallets/{w4}")
+    sender = WalletDetailSchema(**sender_response.json())
+    receiver = WalletDetailSchema(**receiver_response.json())
+    assert sender.balance[CURRENCY_B].total == sender_balance_before - Decimal("50000")
+    assert receiver.balance[CURRENCY_B].total == (
+        receiver_balance_before_value + Decimal("50000")
+    )
+
+
+@pytest.mark.asyncio
+async def test_compound_proposal_idempotency_key_rejects_different_payload(
+    authenticated_client: httpx.AsyncClient,
+    w1: str,
+    w2: str,
+    w3: str,
+    w4: str,
+) -> None:
+    """A key cannot silently return a completed proposal for another transfer."""
+    payload = {
+        "idempotency_key": f"shop-payment:{w1}",
+        "status": "init",
+        "legs": [
+            {
+                "currency": CURRENCY_A,
+                "amount": "100",
+                "participants": [
+                    {"wallet_id": w1, "amount": "-100"},
+                    {"wallet_id": w2, "amount": "100"},
+                ],
+            }
+        ],
+    }
+    first = await authenticated_client.post("/compound-proposals", json=payload)
+    changed = {
+        **payload,
+        "legs": [
+            {
+                "currency": CURRENCY_A,
+                "amount": "100",
+                "participants": [
+                    {"wallet_id": w3, "amount": "-100"},
+                    {"wallet_id": w4, "amount": "100"},
+                ],
+            }
+        ],
+    }
+
+    replay = await authenticated_client.post("/compound-proposals", json=changed)
+
+    assert first.status_code == 201
+    assert replay.status_code == 409
+    assert replay.json()["error_code"] == "idempotency_key_conflict"
+
+
+@pytest.mark.asyncio
+async def test_compound_proposal_idempotent_retry_recovers_after_failed_attempt(
+    authenticated_client: httpx.AsyncClient,
+    w2: str,
+) -> None:
+    """A transient accounting failure can be retried with the same key."""
+    source_response = await authenticated_client.post(
+        "/wallets",
+        json={"workspace_id": "cp_retry_source"},
+    )
+    source_wallet = source_response.json()["uid"]
+    payload = {
+        "description": "retryable gateway top-up",
+        "idempotency_key": f"shop-payment:retry-after-failure:{source_wallet}",
+        "status": "init",
+        "legs": [
+            {
+                "currency": CURRENCY_B,
+                "amount": "1000",
+                "participants": [
+                    {"wallet_id": source_wallet, "amount": "-1000"},
+                    {"wallet_id": w2, "amount": "1000"},
+                ],
+            }
+        ],
+    }
+    first = await authenticated_client.post("/compound-proposals", json=payload)
+    assert first.status_code == 201
+    assert first.json()["status"] == "error"
+
+    await functions.adeposit_wallet(
+        authenticated_client, source_wallet, Decimal("1000"), currency=CURRENCY_B
+    )
+    retry = await authenticated_client.post("/compound-proposals", json=payload)
+
+    assert retry.status_code == 200
+    assert retry.json()["uid"] == first.json()["uid"]
+    assert retry.json()["status"] == "completed"
 
 
 # ---------------------------------------------------------------------------
