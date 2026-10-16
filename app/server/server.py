@@ -9,6 +9,7 @@ from apps.hold.routes import router as wallet_hold_router
 from apps.proposal.routes import router as proposal_router
 from apps.transaction.routes import router as transaction_router
 from apps.wallet.routes import router as wallet_router
+from utils.tracing import install_tracing
 
 from . import config, db
 
@@ -16,6 +17,7 @@ app = app_factory.create_app(
     settings=config.Settings(),
     init_functions=[db.init_db],
 )
+install_tracing(app)
 
 server_router = APIRouter()
 
