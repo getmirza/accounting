@@ -38,9 +38,13 @@ class Transfer(Protocol):
     uid: str
     status: str
 
-    async def save(self) -> object: ...
+    async def save(self) -> object:
+        """Store the whole document."""
+        ...
 
-    async def save_report(self, report: str, *, emit: bool = ...) -> object: ...
+    async def save_report(self, report: str, *, emit: bool = ...) -> object:
+        """Append a line to the task report."""
+        ...
 
 
 async def claim_for_processing(transfer: Transfer) -> bool:

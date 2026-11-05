@@ -6,9 +6,11 @@ Each test reproduces one bug found in the October 2026 audit
 """
 
 import asyncio
+import contextlib
 import uuid
 from collections.abc import AsyncGenerator
 from decimal import Decimal
+from typing import NoReturn
 
 import httpx
 import pytest
@@ -31,7 +33,7 @@ CURRENCY = functions.CURRENCY
 async def wallets(
     authenticated_client: httpx.AsyncClient,
 ) -> AsyncGenerator[tuple[str, str]]:
-    """A funded source wallet (1000) and an empty destination wallet."""
+    """Create a funded source wallet (1000) and an empty destination wallet."""
     tag = uuid.uuid4().hex[:8]
     src = (
         await authenticated_client.post("/wallets", json={"workspace_id": f"a2s{tag}"})
@@ -42,10 +44,8 @@ async def wallets(
     await functions.adeposit_wallet(authenticated_client, src, Decimal("1000"))
     yield src, dst
     for wid in (src, dst):
-        try:
+        with contextlib.suppress(Exception):  # cleanup only
             await functions.aempty_delete_wallet(authenticated_client, wid)
-        except Exception:  # cleanup only
-            pass
 
 
 async def _total(client: httpx.AsyncClient, wallet_id: str) -> Decimal:
@@ -140,7 +140,7 @@ async def test_failure_after_commit_keeps_transfer_completed(
     """R3: a hiccup after the ledger write does not label the transfer an error."""
     src, dst = wallets
 
-    async def broken_save(self: object, *args: object, **kwargs: object) -> None:
+    def broken_save(self: object, *args: object, **kwargs: object) -> NoReturn:
         raise RuntimeError("mongo blip while saving a note")
 
     monkeypatch.setattr(TransactionNote, "save", broken_save)
@@ -172,7 +172,7 @@ async def test_compound_failure_after_commit_keeps_transfer_completed(
     """R3 for compound transfers."""
     src, dst = wallets
 
-    async def broken_save(self: object, *args: object, **kwargs: object) -> None:
+    def broken_save(self: object, *args: object, **kwargs: object) -> NoReturn:
         raise RuntimeError("mongo blip while saving a note")
 
     monkeypatch.setattr(TransactionNote, "save", broken_save)

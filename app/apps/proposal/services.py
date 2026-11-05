@@ -69,8 +69,8 @@ async def write_ledger_rows(
 
         for participant in participants_wallets:
             uid = participant.wallet.uid
-            # `in`, not `or`: a running balance of exactly 0 is a real value.
-            current = balances[uid] if uid in balances else participant.total
+            # A default, not `or`: a running balance of exactly 0 is real.
+            current = balances.get(uid, participant.total)
             new_balance = (current + participant.amount).normalize()
 
             transaction_data = TransactionData(
