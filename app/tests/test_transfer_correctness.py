@@ -283,3 +283,99 @@ async def test_same_wallet_twice_cannot_overdraw(
     assert response.json()["status"] == "error"
     assert await _total(authenticated_client, src) == Decimal("1000")
     assert await _total(authenticated_client, dst) == Decimal("0")
+
+
+@pytest.mark.asyncio
+async def test_edit_racing_a_start_does_not_move_money_twice(
+    authenticated_client: httpx.AsyncClient,
+    wallets: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 via edit: a start that runs while an edit is saving cannot re-run."""
+    src, dst = wallets
+    uid = await _draft(
+        authenticated_client,
+        [{"wallet_id": src, "amount": "-100"}, {"wallet_id": dst, "amount": "100"}],
+    )
+    racer = await Proposal.find_one({"uid": uid})
+    racer.status = "init"
+    started: list[asyncio.Task] = []
+    real_update = Proposal.update_item
+
+    async def update_while_a_start_runs(item: Proposal, data: dict) -> Proposal:
+        task = asyncio.create_task(process_proposal(racer))
+        started.append(task)
+        await asyncio.wait({task}, timeout=1)  # let the start run if it can
+        return await real_update(item, data)
+
+    monkeypatch.setattr(Proposal, "update_item", update_while_a_start_runs)
+    response = await authenticated_client.patch(
+        f"/proposals/{uid}", json={"status": "init"}
+    )
+    assert response.status_code in (200, 400), response.text
+    await asyncio.gather(*started)
+
+    assert len(await racer.get_transactions()) == 2
+    assert await _total(authenticated_client, dst) == Decimal("100")
+
+
+@pytest.mark.asyncio
+async def test_stale_start_failing_before_claim_keeps_completed(
+    authenticated_client: httpx.AsyncClient,
+    wallets: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3: a second start that fails to get the lock leaves a done transfer done."""
+    src, dst = wallets
+    uid = await _draft(
+        authenticated_client,
+        [{"wallet_id": src, "amount": "-100"}, {"wallet_id": dst, "amount": "100"}],
+    )
+    stale = await Proposal.find_one({"uid": uid})
+    stale.status = "init"
+    response = await authenticated_client.post(f"/proposals/{uid}/start")
+    assert response.json()["status"] == "completed"
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lock_times_out(*_args: object, **_kwargs: object) -> AsyncGenerator:
+        raise TimeoutError("could not get the account lock")
+        yield
+
+    monkeypatch.setattr("apps.proposal.services.lock_keys", lock_times_out)
+    await process_proposal(stale)
+
+    stored = await Proposal.find_one({"uid": uid})
+    assert stored.status == "completed"
+    assert len(await stored.get_transactions()) == 2
+
+
+@pytest.mark.asyncio
+async def test_unclaimed_transfer_that_cannot_start_is_marked_error(
+    authenticated_client: httpx.AsyncClient,
+    wallets: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transfer nobody ran, failing before its claim, still ends in error."""
+    src, dst = wallets
+    uid = await _draft(
+        authenticated_client,
+        [{"wallet_id": src, "amount": "-100"}, {"wallet_id": dst, "amount": "100"}],
+    )
+    proposal = await Proposal.find_one({"uid": uid})
+    proposal.status = "init"
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lock_times_out(*_args: object, **_kwargs: object) -> AsyncGenerator:
+        raise TimeoutError("could not get the account lock")
+        yield
+
+    monkeypatch.setattr("apps.proposal.services.lock_keys", lock_times_out)
+    await process_proposal(proposal)
+
+    stored = await Proposal.find_one({"uid": uid})
+    assert stored.status == "error"
+    assert len(await stored.get_transactions()) == 0
