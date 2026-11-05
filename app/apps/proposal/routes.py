@@ -3,9 +3,17 @@
 from fastapi import Request
 from fastapi_mongo_base.errors import BadRequestError
 from fastapi_mongo_base.utils.usso_routes import AbstractTenantUSSORouter
+from usso.user import UserData
+
+from utils.access import require_creator_or_scope
 
 from .models import Proposal
-from .schemas import ProposalCreateSchema, ProposalSchema, ProposalUpdateSchema
+from .schemas import (
+    ProposalCreateSchema,
+    ProposalSchema,
+    ProposalStatus,
+    ProposalUpdateSchema,
+)
 
 
 class ProposalRouter(AbstractTenantUSSORouter):
@@ -71,11 +79,8 @@ class ProposalRouter(AbstractTenantUSSORouter):
     ) -> ProposalSchema:
         """Update an existing proposal."""
         user = await self.get_user(request)
-        item = await self.get_item(
-            uid,
-            tenant_id=user.tenant_id,
-            user_id=user.uid,
-        )
+        item = await self.get_item(uid, tenant_id=user.tenant_id)
+        self._require_creator_or_scope(user, item)
 
         if item.status != "draft":
             raise BadRequestError(
@@ -108,17 +113,39 @@ class ProposalRouter(AbstractTenantUSSORouter):
         return self.update_response_schema(**updated_item.model_dump())
 
     async def start_item(self, request: Request, uid: str) -> ProposalSchema:
-        """Start processing a proposal."""
+        """
+        Start processing a proposal.
+
+        Only its creator, or a caller holding the scope, may start it. A
+        proposal that already left draft/init (processing, completed, error)
+        is returned as it is: starting it again must never re-run it or turn
+        a completed transfer into an error.
+        """
         user = await self.get_user(request)
-        # TODO check who can start processing of the proposal
-        item: Proposal = await self.get_item(
-            uid,
-            tenant_id=user.tenant_id,
-        )
-        if item.status == "draft":
-            item.status = "init"
+        item: Proposal = await self.get_item(uid, tenant_id=user.tenant_id)
+        self._require_creator_or_scope(user, item)
+        if item.status not in (ProposalStatus.draft, ProposalStatus.init):
+            return ProposalSchema(**item.model_dump())
+        if item.status == ProposalStatus.draft:
+            item.status = ProposalStatus.init
         await item.start_processing()
         return ProposalSchema(**item.model_dump())
+
+    def _require_creator_or_scope(self, user: UserData, item: Proposal) -> None:
+        """
+        Allow the proposal's creator, or a caller with the update scope.
+
+        Checked here, not left to the shared library: its item lookup does
+        not filter by owner, so without this any user in the tenant could
+        edit or start someone else's proposal.
+        """
+        require_creator_or_scope(
+            user,
+            created_by={item.user_id, item.issuer_id},
+            resource_path=self.resource_path,
+            action="update",
+            filter_data=item.model_dump(),
+        )
 
 
 router = ProposalRouter().router

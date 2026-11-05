@@ -8,15 +8,19 @@ from fastapi import Query, Request
 from fastapi_mongo_base.errors import BadRequestError, NotFoundError
 from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils.usso_routes import AbstractWorkspaceUSSORouter
+from usso.user import UserData
 
 from server.config import Settings
+from utils.access import require_scope
 
 from . import services
 from .models import Wallet
 from .schemas import (
     BalanceSchema,
+    WalletBalanceType,
     WalletCreateSchema,
     WalletDetailSchema,
+    WalletPurpose,
     WalletTransferSchema,
     WalletUpdateSchema,
 )
@@ -160,6 +164,18 @@ class WalletRouter(AbstractWorkspaceUSSORouter):
                 **data.model_dump(exclude_none=True, exclude={"workspace_id"}),
             },
         )
+        # A treasury or a wallet allowed to go negative can hand out money
+        # without limit, so owning the workspace is not enough to create one.
+        if (
+            data.wallet_purpose == WalletPurpose.treasury
+            or data.balance_type == WalletBalanceType.negative
+        ):
+            require_scope(
+                user,
+                resource_path=self.resource_path,
+                action="manage",
+                filter_data={"workspace_id": data.workspace_id},
+            )
 
         wallets: list[Wallet] = await Wallet.list_items(
             workspace_id=data.workspace_id,
@@ -210,25 +226,39 @@ class WalletRouter(AbstractWorkspaceUSSORouter):
 
         return await super().delete_item(request, uid)
 
-    async def deposit(
-        self,
-        request: Request,
-        uid: str,
-        data: WalletTransferSchema,
-    ) -> WalletDetailSchema:
-        """Deposit funds into a wallet."""
-        user = await self.get_user(request)
+    async def _get_wallet_for_direct_transfer(
+        self, user: UserData, uid: str
+    ) -> Wallet:
+        """
+        Load a wallet for deposit/withdraw, allowed only by an explicit scope.
+
+        Owning the wallet is deliberately not enough: these endpoints move
+        money between the wallet and the treasury, so only services and
+        admins that were granted the scope may call them.
+        """
         item: Wallet = await self.get_item(
             uid,
             workspace_id=None,
             tenant_id=user.tenant_id,
             ignore_workspace_id=True,
         )
-        await self.authorize(
-            action="manage",  # TODO: what is the correct action?
-            user=user,
+        require_scope(
+            user,
+            resource_path=self.resource_path,
+            action="manage",
             filter_data=item.model_dump(),
         )
+        return item
+
+    async def deposit(
+        self,
+        request: Request,
+        uid: str,
+        data: WalletTransferSchema,
+    ) -> WalletDetailSchema:
+        """Deposit funds into a wallet (moves money out of the treasury)."""
+        user = await self.get_user(request)
+        item = await self._get_wallet_for_direct_transfer(user, uid)
         await services.transfer_wallet(
             item,
             data,
@@ -244,19 +274,9 @@ class WalletRouter(AbstractWorkspaceUSSORouter):
         uid: str,
         data: WalletTransferSchema,
     ) -> WalletDetailSchema:
-        """Withdraw funds from a wallet."""
+        """Withdraw funds from a wallet (moves money back to the treasury)."""
         user = await self.get_user(request)
-        item: Wallet = await self.get_item(
-            uid,
-            workspace_id=None,
-            tenant_id=user.tenant_id,
-            ignore_workspace_id=True,
-        )
-        await self.authorize(
-            action="manage",  # TODO: what is the correct action?
-            user=user,
-            filter_data=item.model_dump(),
-        )
+        item = await self._get_wallet_for_direct_transfer(user, uid)
         data.amount = -data.amount
         await services.transfer_wallet(
             item,

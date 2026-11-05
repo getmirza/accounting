@@ -4,7 +4,9 @@ from fastapi import Request, Response
 from fastapi_mongo_base.errors import BadRequestError
 from fastapi_mongo_base.utils.usso_routes import AbstractTenantUSSORouter
 from pymongo.errors import DuplicateKeyError
+from usso.user import UserData
 
+from utils.access import require_creator_or_scope
 from utils.lock import lock_keys
 
 from .models import CompoundProposal
@@ -197,11 +199,8 @@ class CompoundProposalRouter(AbstractTenantUSSORouter):
             data: The compound proposal update data.
         """
         user = await self.get_user(request)
-        item: CompoundProposal = await self.get_item(
-            uid,
-            tenant_id=user.tenant_id,
-            user_id=user.uid,
-        )
+        item: CompoundProposal = await self.get_item(uid, tenant_id=user.tenant_id)
+        self._require_creator_or_scope(user, item)
 
         if item.status != CompoundProposalStatus.draft:
             raise BadRequestError(
@@ -237,16 +236,43 @@ class CompoundProposalRouter(AbstractTenantUSSORouter):
         return self.update_response_schema(**updated_item.model_dump())
 
     async def start_item(self, request: Request, uid: str) -> CompoundProposalSchema:
-        """Manually trigger processing of a compound proposal."""
+        """
+        Manually trigger processing of a compound proposal.
+
+        Only its creator, or a caller holding the scope, may start it. One
+        that already left draft/init is returned as it is, so a repeated
+        start never re-runs it or marks a completed transfer as an error.
+        """
         user = await self.get_user(request)
-        item: CompoundProposal = await self.get_item(
-            uid,
-            tenant_id=user.tenant_id,
-        )
+        item: CompoundProposal = await self.get_item(uid, tenant_id=user.tenant_id)
+        self._require_creator_or_scope(user, item)
+        if item.status not in (
+            CompoundProposalStatus.draft,
+            CompoundProposalStatus.init,
+        ):
+            return CompoundProposalSchema(**item.model_dump())
         if item.status == CompoundProposalStatus.draft:
             item.status = CompoundProposalStatus.init
         await item.start_processing()
         return CompoundProposalSchema(**item.model_dump())
+
+    def _require_creator_or_scope(
+        self, user: UserData, item: CompoundProposal
+    ) -> None:
+        """
+        Allow the proposal's creator, or a caller with the update scope.
+
+        Checked here, not left to the shared library: its item lookup does
+        not filter by owner, so without this any user in the tenant could
+        edit or start someone else's proposal.
+        """
+        require_creator_or_scope(
+            user,
+            created_by={item.user_id, item.issuer_id},
+            resource_path=self.resource_path,
+            action="update",
+            filter_data=item.model_dump(),
+        )
 
 
 router = CompoundProposalRouter().router
