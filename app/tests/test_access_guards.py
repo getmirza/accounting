@@ -37,11 +37,33 @@ ADMIN = UserData(
     workspace_id="test_workspace",
     scopes=["*:*"],
 )
+# Same scopes the SSO "user" role resolves to for a real end user.
 END_USER = UserData(
     sub="guard_end_user",
     tenant_id="test_tenant",
     workspace_id=END_USER_WORKSPACE,
-    scopes=[],
+    scopes=[
+        f"read:finance/*/*?workspace_id={END_USER_WORKSPACE}",
+        "create:finance/ipg/*",
+    ],
+)
+# A user granted "manage" only inside their own workspace: still not
+# allowed to mint money, because deposit needs tenant-wide manage.
+WORKSPACE_MANAGER = UserData(
+    sub="guard_workspace_manager",
+    tenant_id="test_tenant",
+    workspace_id=END_USER_WORKSPACE,
+    scopes=[f"manage:finance/*/*?workspace_id={END_USER_WORKSPACE}"],
+)
+# A user whose update scope is limited to their own proposals.
+OWN_PROPOSAL_EDITOR = UserData(
+    sub="guard_own_editor",
+    tenant_id="test_tenant",
+    workspace_id=OTHER_WORKSPACE,
+    scopes=[
+        f"update:{ProposalRouter().resource_path}?user_id=guard_own_editor",
+        f"update:{CompoundProposalRouter().resource_path}?user_id=guard_own_editor",
+    ],
 )
 PROPOSAL_CREATOR = UserData(
     sub="guard_proposal_creator",
@@ -55,6 +77,8 @@ PROPOSAL_CREATOR = UserData(
 IDENTITIES = {
     "end-user-key": END_USER,
     "proposal-creator-key": PROPOSAL_CREATOR,
+    "workspace-manager-key": WORKSPACE_MANAGER,
+    "own-editor-key": OWN_PROPOSAL_EDITOR,
 }
 
 
@@ -158,6 +182,33 @@ async def test_owner_cannot_withdraw_from_own_wallet(
     assert response.status_code == 403
 
 
+@pytest.mark.parametrize("endpoint", ["deposit", "withdraw"])
+async def test_workspace_scoped_manage_cannot_mint(
+    client_as: Callable[[str], httpx.AsyncClient],
+    authenticated_client: httpx.AsyncClient,
+    own_wallet_id: str,
+    endpoint: str,
+) -> None:
+    """Manage limited to one's own workspace is not enough to move treasury money."""
+    response = await client_as("workspace-manager-key").post(
+        f"/wallets/{own_wallet_id}/{endpoint}",
+        json={"amount": "1000", "currency": CURRENCY},
+    )
+    assert response.status_code == 403
+    assert await _total(authenticated_client, own_wallet_id) == Decimal(0)
+
+
+async def test_deposit_does_not_reveal_whether_a_wallet_exists(
+    client_as: Callable[[str], httpx.AsyncClient],
+) -> None:
+    """Without the scope, an unknown wallet id gets the same 403 as a real one."""
+    response = await client_as("end-user-key").post(
+        "/wallets/does-not-exist/deposit",
+        json={"amount": "1", "currency": CURRENCY},
+    )
+    assert response.status_code == 403
+
+
 async def test_owner_can_still_read_own_wallet(
     client_as: Callable[[str], httpx.AsyncClient],
     own_wallet_id: str,
@@ -191,12 +242,14 @@ async def test_transfer_amount_must_be_positive(
     "extra",
     [{"wallet_purpose": "treasury"}, {"balance_type": "negative"}],
 )
+@pytest.mark.parametrize("api_key", ["end-user-key", "workspace-manager-key"])
 async def test_owner_cannot_create_money_issuing_wallet(
     client_as: Callable[[str], httpx.AsyncClient],
     extra: dict,
+    api_key: str,
 ) -> None:
     """A treasury or negative wallet can hand out money without limit."""
-    response = await client_as("end-user-key").post(
+    response = await client_as(api_key).post(
         "/wallets", json={"workspace_id": END_USER_WORKSPACE, **extra}
     )
     assert response.status_code == 403
@@ -248,6 +301,22 @@ async def test_other_user_cannot_start_or_edit_proposal(
     proposal = await Proposal.find_one({"uid": uid})
     assert proposal is not None
     assert proposal.status == "draft"
+
+
+async def test_own_proposals_scope_does_not_reach_others(
+    client_as: Callable[[str], httpx.AsyncClient],
+    authenticated_client: httpx.AsyncClient,
+    funded_pair: tuple[str, str],
+) -> None:
+    """An update scope limited to one's own proposals can't start another's."""
+    src, dst = funded_pair
+    uid = await _draft_proposal(authenticated_client, src, dst)
+    editor = client_as("own-editor-key")
+
+    assert (await editor.post(f"/proposals/{uid}/start")).status_code == 403
+    compound = await _draft_compound(authenticated_client, src, dst)
+    start = await editor.post(f"/compound-proposals/{compound}/start")
+    assert start.status_code == 403
 
 
 async def test_creator_can_start_own_proposal(
