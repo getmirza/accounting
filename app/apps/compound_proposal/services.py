@@ -221,5 +221,6 @@ async def process_compound_proposal(proposal: CompoundProposal) -> None:
                 return
             tb = "".join(traceback.format_tb(e.__traceback__))
             await session.rollback()
-            if await may_mark_failed(proposal, claimed=claimed):
-                await fail_compound_proposal(proposal, f"{tb}\n{type(e)}: {e}")
+            report = f"{tb}\n{type(e)}: {e}"
+            if await may_mark_failed(proposal, claimed=claimed, report=report):
+                await fail_compound_proposal(proposal, report)

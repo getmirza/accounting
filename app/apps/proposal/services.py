@@ -189,5 +189,6 @@ async def process_proposal(proposal: Proposal) -> None:
             traceback_str = "".join(traceback.format_tb(e.__traceback__))
 
             await session.rollback()
-            if await may_mark_failed(proposal, claimed=claimed):
-                await fail_proposal(proposal, f"{traceback_str}\n{type(e)}: {e}")
+            report = f"{traceback_str}\n{type(e)}: {e}"
+            if await may_mark_failed(proposal, claimed=claimed, report=report):
+                await fail_proposal(proposal, report)

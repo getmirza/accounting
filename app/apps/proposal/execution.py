@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 CLAIMABLE_STATUSES = ("draft", "init")
 COMPLETED_SAVE_ATTEMPTS = 3
+# What the edit routes may change on a draft (see the *UpdateSchema classes).
+EDITABLE_FIELDS = ("description", "note", "meta_data")
 
 
 class Transfer(Protocol):
@@ -79,25 +81,61 @@ async def claim_for_processing(transfer: Transfer) -> bool:
     """
     async with lock_keys([transfer_lock_key(transfer.uid)]):
         claimed = await _move_if_claimable(transfer, "processing")
-    if claimed:
-        transfer.status = "processing"
+        if claimed:
+            transfer.status = "processing"
+            await _take_stored_edits(transfer)
     return claimed
 
 
-async def may_mark_failed(transfer: Transfer, *, claimed: bool) -> bool:
+async def _take_stored_edits(transfer: Transfer) -> None:
     """
-    Whether a failed run may label the transfer an error.
+    Use the fields an edit may have saved after this copy was read.
 
-    A run that claimed the transfer may. A run that failed before claiming
-    (lock timeout, a Mongo blip) may only if nobody else has claimed it
-    since; otherwise its stale copy would overwrite another run's result.
+    A start can read a draft, wait for the account locks, and meanwhile an
+    edit is accepted. Edits change only these fields (never amounts or
+    wallets), so taking them from the store keeps the edit instead of
+    overwriting it when the run saves the transfer.
+    """
+    try:
+        stored = await type(transfer).get(transfer.id)
+    except Exception:
+        logger.exception("could not reload edits transfer=%s", transfer.uid)
+        return
+    if stored is None:
+        return
+    for field in EDITABLE_FIELDS:
+        setattr(transfer, field, getattr(stored, field, None))
+
+
+async def may_mark_failed(transfer: Transfer, *, claimed: bool, report: str) -> bool:
+    """
+    Settle a run that failed before its ledger write.
+
+    Returns True when the caller should mark the transfer failed itself (it
+    claimed it, so no one else writes it). A run that failed before claiming
+    (lock timeout, a Mongo blip) never saves its stale copy: it sets error
+    and the report in one conditional update, and only if the transfer is
+    still unclaimed; otherwise another run owns it and its status is kept.
     """
     if claimed:
         return True
     try:
-        if await _move_if_claimable(transfer, "error"):
-            return True
-        await reload_status(transfer)
+        collection = type(transfer).get_pymongo_collection()
+        result = await collection.update_one(
+            {"_id": transfer.id, "status": {"$in": list(CLAIMABLE_STATUSES)}},
+            {
+                "$set": {
+                    "status": "error",
+                    "task_report": report,
+                    "updated_at": datetime.now(UTC),
+                }
+            },
+        )
+        if result.modified_count == 1:
+            transfer.status = "error"
+            logger.warning("transfer failed before start uid=%s", transfer.uid)
+        else:
+            await reload_status(transfer)
     except Exception:
         logger.exception("could not settle a failed start transfer=%s", transfer.uid)
     return False

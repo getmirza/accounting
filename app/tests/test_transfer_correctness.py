@@ -378,4 +378,30 @@ async def test_unclaimed_transfer_that_cannot_start_is_marked_error(
 
     stored = await Proposal.find_one({"uid": uid})
     assert stored.status == "error"
+    assert "could not get the account lock" in (stored.task_report or "")
     assert len(await stored.get_transactions()) == 0
+
+
+@pytest.mark.asyncio
+async def test_start_keeps_an_edit_saved_while_it_waited(
+    authenticated_client: httpx.AsyncClient, wallets: tuple[str, str]
+) -> None:
+    """An edit accepted before the claim is kept, not overwritten by the run."""
+    src, dst = wallets
+    uid = await _draft(
+        authenticated_client,
+        [{"wallet_id": src, "amount": "-100"}, {"wallet_id": dst, "amount": "100"}],
+    )
+    waiting_start = await Proposal.find_one({"uid": uid})
+    waiting_start.status = "init"
+    edit = await authenticated_client.patch(
+        f"/proposals/{uid}", json={"note": "edited while waiting"}
+    )
+    assert edit.status_code == 200, edit.text
+
+    await process_proposal(waiting_start)
+
+    stored = await Proposal.find_one({"uid": uid})
+    assert stored.status == "completed"
+    assert stored.note == "edited while waiting"
+    assert await _total(authenticated_client, dst) == Decimal("100")
