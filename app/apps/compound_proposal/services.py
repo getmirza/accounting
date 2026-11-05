@@ -10,6 +10,16 @@ from apps.proposal.account_lock import (
     account_lock_keys,
     collect_compound_proposal_accounts,
 )
+from apps.proposal.execution import (
+    CLAIMABLE_STATUSES,
+    check_hold_captures,
+    claim_for_processing,
+    mark_completed,
+    may_mark_failed,
+    release_holds_after_commit,
+    reload_status,
+    run_after_commit,
+)
 from apps.proposal.validators import (
     ParticipantWallet,
     check_balances_with_running,
@@ -91,7 +101,7 @@ async def _write_all_legs(
     all_leg_wallets: list[tuple[CompoundProposalLeg, list[ParticipantWallet]]],
     session: AsyncSession,
 ) -> None:
-    """Write all leg transactions in a single SQL transaction and release holds."""
+    """Write all leg transactions in a single SQL transaction (nothing else)."""
     async with session.begin():
         meta_data = proposal.meta_data or {}
         latest_transaction = await Transaction.get_latest_transaction(
@@ -134,14 +144,6 @@ async def _write_all_legs(
                 )
                 balances[balance_key] = new_balance
 
-                if participant.hold:
-                    logging.info(
-                        "release hold amount: %s (compound proposal %s)",
-                        participant.amount,
-                        proposal.uid,
-                    )
-                    await participant.hold.release(-participant.amount)
-
 
 async def _attach_notes(
     proposal: CompoundProposal,
@@ -163,6 +165,21 @@ async def _attach_notes(
         ).save()
 
 
+async def _finish(
+    proposal: CompoundProposal,
+    all_leg_wallets: list[tuple[CompoundProposalLeg, list[ParticipantWallet]]],
+) -> None:
+    """Post-commit steps. The money has moved; nothing here can undo it."""
+    await release_holds_after_commit(
+        proposal.uid, (pw for _leg, wallets in all_leg_wallets for pw in wallets)
+    )
+    if proposal.note:
+        await run_after_commit(
+            "notes", proposal.uid, lambda: _attach_notes(proposal, all_leg_wallets)
+        )
+    await mark_completed(proposal, "CompoundProposal processed successfully")
+
+
 async def process_compound_proposal(proposal: CompoundProposal) -> None:
     """
     Process a compound proposal atomically across all legs.
@@ -172,28 +189,38 @@ async def process_compound_proposal(proposal: CompoundProposal) -> None:
     rolled back so no leg is partially committed.
     """
     logging.info("Processing compound proposal %s", proposal.uid)
+    if proposal.status not in CLAIMABLE_STATUSES:
+        return  # already processing or finished: nothing to run again
+    claimed = committed = False
     async with async_session() as session:
         try:
             _validate_compound_proposal(proposal)
             async with lock_keys(
                 account_lock_keys(collect_compound_proposal_accounts(proposal))
             ):
-                proposal.status = CompoundProposalStatus.processing
-                await proposal.save()
+                if not await claim_for_processing(proposal):
+                    await reload_status(proposal)
+                    return
+                claimed = True
 
                 all_leg_wallets = await _validate_all_legs(proposal)
-                await _write_all_legs(proposal, all_leg_wallets, session)
-
-                if proposal.note:
-                    await _attach_notes(proposal, all_leg_wallets)
-
-                proposal.status = CompoundProposalStatus.completed
-                await proposal.save_report(
-                    "CompoundProposal processed successfully", emit=False
+                check_hold_captures(
+                    pw for _leg, wallets in all_leg_wallets for pw in wallets
                 )
-                await proposal.save()
+                await _write_all_legs(proposal, all_leg_wallets, session)
+                committed = True
+                await _finish(proposal, all_leg_wallets)
 
         except Exception as e:
+            if committed:
+                # _finish never raises; last safety net so a committed
+                # transfer is never labelled an error.
+                logging.exception(
+                    "after-commit step raised for compound %s", proposal.uid
+                )
+                return
             tb = "".join(traceback.format_tb(e.__traceback__))
             await session.rollback()
-            await fail_compound_proposal(proposal, f"{tb}\n{type(e)}: {e}")
+            report = f"{tb}\n{type(e)}: {e}"
+            if await may_mark_failed(proposal, claimed=claimed, report=report):
+                await fail_compound_proposal(proposal, report)

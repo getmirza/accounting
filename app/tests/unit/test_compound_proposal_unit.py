@@ -512,6 +512,10 @@ async def test_process_locks_accounts_before_reading_balances() -> None:
             return_value=mock_session,
         ),
         patch(
+            "apps.compound_proposal.services.claim_for_processing",
+            AsyncMock(return_value=True),
+        ),
+        patch(
             "apps.compound_proposal.services.lock_keys",
             tracking_lock,
         ),
@@ -557,6 +561,10 @@ async def test_process_sets_error_on_validation_failure() -> None:
             return_value=[],
         ),
         patch(
+            "apps.compound_proposal.services.claim_for_processing",
+            AsyncMock(return_value=True),
+        ),
+        patch(
             "apps.compound_proposal.services.lock_keys",
             _noop_lock_keys,
         ),
@@ -599,6 +607,10 @@ async def test_process_does_not_write_sql_on_validation_error() -> None:
         patch(
             "apps.compound_proposal.services.collect_compound_proposal_accounts",
             return_value=[],
+        ),
+        patch(
+            "apps.compound_proposal.services.claim_for_processing",
+            AsyncMock(return_value=True),
         ),
         patch(
             "apps.compound_proposal.services.lock_keys",

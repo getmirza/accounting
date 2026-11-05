@@ -8,14 +8,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from apps.transaction import repository as transaction_repository
 from apps.transaction.models import Transaction, TransactionNote
 from apps.transaction.schemas import TransactionData, TransactionSchema
-from core.exceptions import (
-    ProposalAlreadyProcessedError,
-    ProposalParticipantsEmptyError,
-)
+from core.exceptions import ProposalParticipantsEmptyError
 from server.db import async_session
 from utils.lock import lock_keys
 
 from .account_lock import account_lock_keys, collect_proposal_accounts
+from .execution import (
+    CLAIMABLE_STATUSES,
+    check_hold_captures,
+    claim_for_processing,
+    mark_completed,
+    may_mark_failed,
+    release_holds_after_commit,
+    reload_status,
+    run_after_commit,
+)
 from .models import Proposal
 from .schemas import ProposalStatus
 from .validators import (
@@ -45,14 +52,13 @@ async def fail_proposal(
     await proposal.save_and_emit()
 
 
-async def success_proposal(
+async def write_ledger_rows(
     tenant_id: str,
     proposal: Proposal,
     participants_wallets: list[ParticipantWallet],
     session: AsyncSession,
-    **kwargs: object,
 ) -> None:
-    """Process a successful proposal by creating transactions and updating balances."""
+    """Write one ledger row per participant in a single SQL transaction."""
     async with session.begin():
         meta_data = proposal.meta_data or {}
         balances: dict[str, Decimal] = {}
@@ -63,17 +69,17 @@ async def success_proposal(
         previous_chain_hash = latest_transaction.chain_sig if latest_transaction else ""
 
         for participant in participants_wallets:
-            new_balance = (
-                (balances.get(participant.wallet.uid) or participant.total)
-                + participant.amount
-            ).normalize()
+            uid = participant.wallet.uid
+            # A default, not `or`: a running balance of exactly 0 is real.
+            current = balances.get(uid, participant.total)
+            new_balance = (current + participant.amount).normalize()
 
             transaction_data = TransactionData(
                 tenant_id=tenant_id,
                 workspace_id=participant.wallet.workspace_id,
                 meta_data=meta_data,
                 proposal_id=proposal.uid,
-                wallet_id=participant.wallet.uid,
+                wallet_id=uid,
                 amount=participant.amount,
                 currency=proposal.currency,
                 balance=new_balance,
@@ -95,45 +101,62 @@ async def success_proposal(
                     },
                 ),
             )
-            balances[participant.wallet.uid] = new_balance
+            balances[uid] = new_balance
             transaction_repository.add(session, transaction)
 
-            if participant.hold:
-                logging.info("relaese hold amount: %s", participant.amount)
-                await participant.hold.release(-participant.amount)
 
+async def attach_notes(tenant_id: str, proposal: Proposal) -> None:
+    """Attach the proposal note to each of its ledger rows."""
+    for transaction in await proposal.get_transactions():
+        note = TransactionNote(
+            tenant_id=tenant_id,
+            workspace_id=transaction.workspace_id,
+            transaction_id=transaction.uid,
+            note=proposal.note,
+        )
+        await note.save()
+
+
+async def finish_proposal(
+    proposal: Proposal, participants_wallets: list[ParticipantWallet]
+) -> None:
+    """Post-commit steps. The money has moved; nothing here can undo it."""
+    await release_holds_after_commit(proposal.uid, participants_wallets)
     if proposal.note:
-        for transaction in await proposal.get_transactions():
-            note = TransactionNote(
-                tenant_id=tenant_id,
-                workspace_id=transaction.workspace_id,
-                transaction_id=transaction.uid,
-                note=proposal.note,
-            )
-            await note.save()
-    proposal.status = ProposalStatus.completed
-    await proposal.save_report("Proposal processed successfully", emit=False)
-    await proposal.save()
+        await run_after_commit(
+            "notes",
+            proposal.uid,
+            lambda: attach_notes(proposal.tenant_id, proposal),
+        )
+    await mark_completed(proposal, "Proposal processed successfully")
 
 
 def validate_proposal(proposal: Proposal) -> None:
-    """Validate that a proposal is in the correct state to be processed."""
-    if proposal.status != "init":
-        raise ProposalAlreadyProcessedError(proposal.uid)
+    """Validate that a proposal has something to process."""
     if not proposal.participants:
         raise ProposalParticipantsEmptyError()
 
 
 async def process_proposal(proposal: Proposal) -> None:
-    """Process a proposal by validating it and executing the transaction."""
+    """
+    Run a proposal once: claim, check, write the ledger, then finish.
+
+    See `apps/proposal/execution.py` for why the steps are in this order.
+    """
     logging.info("Processing proposal %s", proposal.uid)
+    if proposal.status not in CLAIMABLE_STATUSES:
+        # Already processing or finished: starting it again changes nothing.
+        return
+    claimed = committed = False
     async with async_session() as session:
         try:
             validate_proposal(proposal)
             keys = account_lock_keys(collect_proposal_accounts(proposal))
             async with lock_keys(keys):
-                proposal.status = ProposalStatus.processing
-                await proposal.save()
+                if not await claim_for_processing(proposal):
+                    await reload_status(proposal)
+                    return
+                claimed = True
 
                 participants_wallets = await get_participant_wallets(
                     proposal.participants,
@@ -144,18 +167,28 @@ async def process_proposal(proposal: Proposal) -> None:
                 validate_leg_amounts(proposal.amount, participants_wallets)
                 check_balances(participants=participants_wallets)
                 validate_participants(participants_wallets, proposal.tenant_id)
+                check_hold_captures(participants_wallets)
 
-                await success_proposal(
+                await write_ledger_rows(
                     proposal.tenant_id,
                     proposal,
                     participants_wallets,
                     session,
                 )
+                committed = True
+                await finish_proposal(proposal, participants_wallets)
 
         except Exception as e:
+            if committed:
+                # finish_proposal never raises; this is a last safety net so a
+                # committed transfer is never labelled an error.
+                logging.exception("after-commit step raised for %s", proposal.uid)
+                return
             import traceback
 
             traceback_str = "".join(traceback.format_tb(e.__traceback__))
 
             await session.rollback()
-            await fail_proposal(proposal, f"{traceback_str}\n{type(e)}: {e}")
+            report = f"{traceback_str}\n{type(e)}: {e}"
+            if await may_mark_failed(proposal, claimed=claimed, report=report):
+                await fail_proposal(proposal, report)
