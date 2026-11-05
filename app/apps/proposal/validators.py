@@ -147,11 +147,17 @@ def check_balances_with_running(
     already applied by previously validated legs in the same compound proposal.
     This lets a later leg spend funds credited by an earlier leg, while still
     guaranteeing no wallet goes negative at any intermediate step.
+
+    Within this leg the same running total is kept too, so a wallet listed
+    twice cannot spend its balance twice (audit R6). The caller's
+    ``running_deltas`` is not changed.
     """
+    deltas = dict(running_deltas)
     for participant in participants:
         key = (participant.wallet.uid, currency)
-        prior_delta = running_deltas.get(key, Decimal(0))
+        prior_delta = deltas.get(key, Decimal(0))
         effective_available = participant.available + prior_delta
+        deltas[key] = prior_delta + participant.amount
 
         if participant.wallet.balance_type == WalletBalanceType.positive and (
             effective_available + participant.amount < 0
