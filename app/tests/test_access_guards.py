@@ -74,7 +74,15 @@ PROPOSAL_CREATOR = UserData(
         f"create:{CompoundProposalRouter().resource_path}",
     ],
 )
+# The owner's real finance API key in production.
+FINANCE_ADMIN_KEY = UserData(
+    sub="guard_finance_admin",
+    tenant_id="test_tenant",
+    workspace_id="guard_admin_ws",
+    scopes=["manage:finance/*/*"],
+)
 IDENTITIES = {
+    "finance-admin-key": FINANCE_ADMIN_KEY,
     "end-user-key": END_USER,
     "proposal-creator-key": PROPOSAL_CREATOR,
     "workspace-manager-key": WORKSPACE_MANAGER,
@@ -195,6 +203,28 @@ async def test_workspace_scoped_manage_cannot_mint(
         json={"amount": "1000", "currency": CURRENCY},
     )
     assert response.status_code == 403
+    assert await _total(authenticated_client, own_wallet_id) == Decimal(0)
+
+
+async def test_finance_admin_key_can_still_deposit_and_withdraw(
+    client_as: Callable[[str], httpx.AsyncClient],
+    authenticated_client: httpx.AsyncClient,
+    own_wallet_id: str,
+) -> None:
+    """The admin key used in production (manage:finance/*/*) keeps working."""
+    admin = client_as("finance-admin-key")
+    deposit = await admin.post(
+        f"/wallets/{own_wallet_id}/deposit",
+        json={"amount": "50", "currency": CURRENCY},
+    )
+    assert deposit.status_code == 200, deposit.text
+    assert await _total(authenticated_client, own_wallet_id) == Decimal(50)
+
+    withdraw = await admin.post(
+        f"/wallets/{own_wallet_id}/withdraw",
+        json={"amount": "50", "currency": CURRENCY},
+    )
+    assert withdraw.status_code == 200, withdraw.text
     assert await _total(authenticated_client, own_wallet_id) == Decimal(0)
 
 

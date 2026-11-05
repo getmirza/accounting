@@ -165,17 +165,13 @@ class WalletRouter(AbstractWorkspaceUSSORouter):
             },
         )
         # A treasury or a wallet allowed to go negative can hand out money
-        # without limit, so owning the workspace is not enough to create one.
+        # without limit: only tenant-wide manage may create one, never the
+        # owner of a workspace or a manage scope limited to it.
         if (
             data.wallet_purpose == WalletPurpose.treasury
             or data.balance_type == WalletBalanceType.negative
         ):
-            require_scope(
-                user,
-                resource_path=self.resource_path,
-                action="manage",
-                filter_data={"workspace_id": data.workspace_id},
-            )
+            require_scope(user, resource_path=self.resource_path, action="manage")
 
         wallets: list[Wallet] = await Wallet.list_items(
             workspace_id=data.workspace_id,
@@ -228,25 +224,21 @@ class WalletRouter(AbstractWorkspaceUSSORouter):
 
     async def _get_wallet_for_direct_transfer(self, user: UserData, uid: str) -> Wallet:
         """
-        Load a wallet for deposit/withdraw, allowed only by an explicit scope.
+        Load a wallet for deposit/withdraw, allowed only by tenant-wide manage.
 
-        Owning the wallet is deliberately not enough: these endpoints move
-        money between the wallet and the treasury, so only services and
-        admins that were granted the scope may call them.
+        Owning the wallet is deliberately not enough, and neither is a manage
+        scope limited to one workspace: these endpoints move money between
+        the wallet and the treasury, so only services and admins granted an
+        unrestricted scope may call them. The scope is checked before the
+        lookup, so a caller without it can't tell which wallet ids exist.
         """
-        item: Wallet = await self.get_item(
+        require_scope(user, resource_path=self.resource_path, action="manage")
+        return await self.get_item(
             uid,
             workspace_id=None,
             tenant_id=user.tenant_id,
             ignore_workspace_id=True,
         )
-        require_scope(
-            user,
-            resource_path=self.resource_path,
-            action="manage",
-            filter_data=item.model_dump(),
-        )
-        return item
 
     async def deposit(
         self,

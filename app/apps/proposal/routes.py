@@ -144,7 +144,9 @@ class ProposalRouter(AbstractTenantUSSORouter):
             created_by={item.user_id, item.issuer_id},
             resource_path=self.resource_path,
             action="update",
-            filter_data=item.model_dump(),
+            # Only the fields a scope may legitimately be limited by; any
+            # other field could otherwise match a filter by coincidence.
+            filter_data={"tenant_id": item.tenant_id, "user_id": item.user_id},
         )
 
 

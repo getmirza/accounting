@@ -22,7 +22,15 @@ def has_scope(
     action: str,
     filter_data: dict | None = None,
 ) -> bool:
-    """Return True when one of the caller's scopes grants this action."""
+    """
+    Return True when one of the caller's scopes grants this action.
+
+    With ``filter_data=None`` only an unrestricted scope matches (e.g.
+    ``manage:finance/*/*`` or ``*:*``); a scope limited by a filter such as
+    ``?workspace_id=...`` does not. With ``filter_data``, usso checks each
+    field on its own and grants access if any single field satisfies all of
+    a scope's filters, so pass only the fields a scope may be limited by.
+    """
     return authorization.check_access(
         user_scopes=list(user.scopes or []),
         resource_path=resource_path,
