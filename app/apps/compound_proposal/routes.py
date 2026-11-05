@@ -256,9 +256,7 @@ class CompoundProposalRouter(AbstractTenantUSSORouter):
         await item.start_processing()
         return CompoundProposalSchema(**item.model_dump())
 
-    def _require_creator_or_scope(
-        self, user: UserData, item: CompoundProposal
-    ) -> None:
+    def _require_creator_or_scope(self, user: UserData, item: CompoundProposal) -> None:
         """
         Allow the proposal's creator, or a caller with the update scope.
 

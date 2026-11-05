@@ -226,9 +226,7 @@ class WalletRouter(AbstractWorkspaceUSSORouter):
 
         return await super().delete_item(request, uid)
 
-    async def _get_wallet_for_direct_transfer(
-        self, user: UserData, uid: str
-    ) -> Wallet:
+    async def _get_wallet_for_direct_transfer(self, user: UserData, uid: str) -> Wallet:
         """
         Load a wallet for deposit/withdraw, allowed only by an explicit scope.
 

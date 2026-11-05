@@ -91,7 +91,7 @@ async def client_as(
 
 @pytest_asyncio.fixture(scope="module", autouse=True)
 async def hide_wallets_afterwards() -> AsyncGenerator[None]:
-    """Soft-delete every wallet this module created, so later modules start clean."""
+    """Soft-delete this module's wallets so later modules start clean."""
     yield
     for workspace_id in (END_USER_WORKSPACE, "guard_src", "guard_dst"):
         for wallet in await Wallet.find({"workspace_id": workspace_id}).to_list():
@@ -101,7 +101,7 @@ async def hide_wallets_afterwards() -> AsyncGenerator[None]:
 
 @pytest_asyncio.fixture(scope="module")
 async def own_wallet_id(authenticated_client: httpx.AsyncClient) -> str:
-    """A regular wallet in the end user's own workspace."""
+    """Create a regular wallet in the end user's own workspace."""
     response = await authenticated_client.post(
         "/wallets", json={"workspace_id": END_USER_WORKSPACE}
     )
@@ -111,7 +111,7 @@ async def own_wallet_id(authenticated_client: httpx.AsyncClient) -> str:
 
 @pytest_asyncio.fixture(scope="module")
 async def funded_pair(authenticated_client: httpx.AsyncClient) -> tuple[str, str]:
-    """Two wallets; the first one funded by an admin deposit."""
+    """Create two wallets and fund the first one with an admin deposit."""
     src = await authenticated_client.post(
         "/wallets", json={"workspace_id": "guard_src"}
     )
