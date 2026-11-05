@@ -22,6 +22,7 @@ from decimal import Decimal
 from typing import Protocol
 
 from core.exceptions import HoldReleaseError
+from utils.lock import lock_keys
 
 from .validators import ParticipantWallet
 
@@ -47,6 +48,28 @@ class Transfer(Protocol):
         ...
 
 
+def transfer_lock_key(uid: str) -> str:
+    """
+    Lock shared by claiming a transfer and editing it.
+
+    An edit reads the transfer and saves the whole document; holding this
+    lock across both means it can never write an old draft/init status back
+    over a transfer another request has just claimed (which would let it run
+    a second time).
+    """
+    return f"accounting:transfer:{uid}"
+
+
+async def _move_if_claimable(transfer: Transfer, status: str) -> bool:
+    """Set a status only if the stored transfer is still draft/init."""
+    collection = type(transfer).get_pymongo_collection()
+    result = await collection.update_one(
+        {"_id": transfer.id, "status": {"$in": list(CLAIMABLE_STATUSES)}},
+        {"$set": {"status": status, "updated_at": datetime.now(UTC)}},
+    )
+    return result.modified_count == 1
+
+
 async def claim_for_processing(transfer: Transfer) -> bool:
     """
     Atomically move a transfer from draft/init to processing.
@@ -54,15 +77,30 @@ async def claim_for_processing(transfer: Transfer) -> bool:
     Returns False when another start already claimed it (or it finished), in
     which case the caller must not touch the ledger.
     """
-    collection = type(transfer).get_pymongo_collection()
-    result = await collection.update_one(
-        {"_id": transfer.id, "status": {"$in": list(CLAIMABLE_STATUSES)}},
-        {"$set": {"status": "processing", "updated_at": datetime.now(UTC)}},
-    )
-    if result.modified_count != 1:
-        return False
-    transfer.status = "processing"
-    return True
+    async with lock_keys([transfer_lock_key(transfer.uid)]):
+        claimed = await _move_if_claimable(transfer, "processing")
+    if claimed:
+        transfer.status = "processing"
+    return claimed
+
+
+async def may_mark_failed(transfer: Transfer, *, claimed: bool) -> bool:
+    """
+    Whether a failed run may label the transfer an error.
+
+    A run that claimed the transfer may. A run that failed before claiming
+    (lock timeout, a Mongo blip) may only if nobody else has claimed it
+    since; otherwise its stale copy would overwrite another run's result.
+    """
+    if claimed:
+        return True
+    try:
+        if await _move_if_claimable(transfer, "error"):
+            return True
+        await reload_status(transfer)
+    except Exception:
+        logger.exception("could not settle a failed start transfer=%s", transfer.uid)
+    return False
 
 
 async def reload_status(transfer: Transfer) -> None:

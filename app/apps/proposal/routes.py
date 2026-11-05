@@ -6,7 +6,9 @@ from fastapi_mongo_base.utils.usso_routes import AbstractTenantUSSORouter
 from usso.user import UserData
 
 from utils.access import require_creator_or_scope
+from utils.lock import lock_keys
 
+from .execution import transfer_lock_key
 from .models import Proposal
 from .schemas import (
     ProposalCreateSchema,
@@ -79,33 +81,39 @@ class ProposalRouter(AbstractTenantUSSORouter):
     ) -> ProposalSchema:
         """Update an existing proposal."""
         user = await self.get_user(request)
-        item = await self.get_item(uid, tenant_id=user.tenant_id)
-        self._require_creator_or_scope(user, item)
+        # Read and save under the transfer lock, so a stale draft can never be
+        # written back over a transfer another request has just claimed.
+        async with lock_keys([transfer_lock_key(uid)]):
+            item = await self.get_item(uid, tenant_id=user.tenant_id)
+            self._require_creator_or_scope(user, item)
 
-        if item.status != "draft":
-            raise BadRequestError(
-                error_code="proposal_not_editable",
-                detail="Only draft proposals can be updated",
-                message={
-                    "en": "Only draft proposals can be updated.",
-                    "fa": "فقط درخواست‌های پیش‌نویس قابل ویرایش هستند.",
-                },
+            if item.status != "draft":
+                raise BadRequestError(
+                    error_code="proposal_not_editable",
+                    detail="Only draft proposals can be updated",
+                    message={
+                        "en": "Only draft proposals can be updated.",
+                        "fa": "فقط درخواست‌های پیش‌نویس قابل ویرایش هستند.",
+                    },
+                )
+
+            if data.status and data.status != "init":
+                raise BadRequestError(
+                    error_code="invalid_proposal_status_transition",
+                    detail="Proposal status can only be changed to init",
+                    message={
+                        "en": "Proposal status can only be changed to init.",
+                        "fa": (
+                            "وضعیت درخواست فقط می‌تواند به حالت شروع پردازش "
+                            "تغییر کند."
+                        ),
+                    },
+                )
+
+            updated_item: Proposal = await self.model.update_item(
+                item,
+                data.model_dump(exclude_none=True),
             )
-
-        if data.status and data.status != "init":
-            raise BadRequestError(
-                error_code="invalid_proposal_status_transition",
-                detail="Proposal status can only be changed to init",
-                message={
-                    "en": "Proposal status can only be changed to init.",
-                    "fa": "وضعیت درخواست فقط می‌تواند به حالت شروع پردازش تغییر کند.",
-                },
-            )
-
-        updated_item: Proposal = await self.model.update_item(
-            item,
-            data.model_dump(exclude_none=True),
-        )
 
         if updated_item.status == "init":
             return await self.start_item(request, item.uid)

@@ -7,6 +7,7 @@ from pymongo.errors import DuplicateKeyError
 from usso.user import UserData
 
 from utils.access import require_creator_or_scope
+from apps.proposal.execution import transfer_lock_key
 from utils.lock import lock_keys
 
 from .models import CompoundProposal
@@ -199,36 +200,41 @@ class CompoundProposalRouter(AbstractTenantUSSORouter):
             data: The compound proposal update data.
         """
         user = await self.get_user(request)
-        item: CompoundProposal = await self.get_item(uid, tenant_id=user.tenant_id)
-        self._require_creator_or_scope(user, item)
-
-        if item.status != CompoundProposalStatus.draft:
-            raise BadRequestError(
-                error_code="compound_proposal_not_editable",
-                detail="Only draft compound proposals can be updated",
-                message={
-                    "en": "Only draft compound proposals can be updated.",
-                    "fa": "فقط درخواست‌های تجمیعی پیش‌نویس قابل ویرایش هستند.",
-                },
+        # Read and save under the transfer lock, so a stale draft can never be
+        # written back over a transfer another request has just claimed.
+        async with lock_keys([transfer_lock_key(uid)]):
+            item: CompoundProposal = await self.get_item(
+                uid, tenant_id=user.tenant_id
             )
+            self._require_creator_or_scope(user, item)
 
-        if data.status and data.status != CompoundProposalStatus.init:
-            raise BadRequestError(
-                error_code="invalid_compound_proposal_status_transition",
-                detail="Compound proposal status can only be changed to init",
-                message={
-                    "en": "Compound proposal status can only be changed to init.",
-                    "fa": (
-                        "وضعیت درخواست تجمیعی فقط می‌تواند به حالت شروع پردازش "
-                        "تغییر کند."
-                    ),
-                },
+            if item.status != CompoundProposalStatus.draft:
+                raise BadRequestError(
+                    error_code="compound_proposal_not_editable",
+                    detail="Only draft compound proposals can be updated",
+                    message={
+                        "en": "Only draft compound proposals can be updated.",
+                        "fa": "فقط درخواست‌های تجمیعی پیش‌نویس قابل ویرایش هستند.",
+                    },
+                )
+
+            if data.status and data.status != CompoundProposalStatus.init:
+                raise BadRequestError(
+                    error_code="invalid_compound_proposal_status_transition",
+                    detail="Compound proposal status can only be changed to init",
+                    message={
+                        "en": "Compound proposal status can only be changed to init.",
+                        "fa": (
+                            "وضعیت درخواست تجمیعی فقط می‌تواند به حالت شروع "
+                            "پردازش تغییر کند."
+                        ),
+                    },
+                )
+
+            updated_item: CompoundProposal = await self.model.update_item(
+                item,
+                data.model_dump(exclude_none=True),
             )
-
-        updated_item: CompoundProposal = await self.model.update_item(
-            item,
-            data.model_dump(exclude_none=True),
-        )
 
         if updated_item.status == CompoundProposalStatus.init:
             return await self.start_item(request, item.uid)

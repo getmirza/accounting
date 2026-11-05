@@ -15,6 +15,7 @@ from apps.proposal.execution import (
     check_hold_captures,
     claim_for_processing,
     mark_completed,
+    may_mark_failed,
     release_holds_after_commit,
     reload_status,
     run_after_commit,
@@ -190,7 +191,7 @@ async def process_compound_proposal(proposal: CompoundProposal) -> None:
     logging.info("Processing compound proposal %s", proposal.uid)
     if proposal.status not in CLAIMABLE_STATUSES:
         return  # already processing or finished: nothing to run again
-    committed = False
+    claimed = committed = False
     async with async_session() as session:
         try:
             _validate_compound_proposal(proposal)
@@ -200,6 +201,7 @@ async def process_compound_proposal(proposal: CompoundProposal) -> None:
                 if not await claim_for_processing(proposal):
                     await reload_status(proposal)
                     return
+                claimed = True
 
                 all_leg_wallets = await _validate_all_legs(proposal)
                 check_hold_captures(
@@ -219,4 +221,5 @@ async def process_compound_proposal(proposal: CompoundProposal) -> None:
                 return
             tb = "".join(traceback.format_tb(e.__traceback__))
             await session.rollback()
-            await fail_compound_proposal(proposal, f"{tb}\n{type(e)}: {e}")
+            if await may_mark_failed(proposal, claimed=claimed):
+                await fail_compound_proposal(proposal, f"{tb}\n{type(e)}: {e}")

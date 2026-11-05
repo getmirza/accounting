@@ -18,6 +18,7 @@ from .execution import (
     check_hold_captures,
     claim_for_processing,
     mark_completed,
+    may_mark_failed,
     release_holds_after_commit,
     reload_status,
     run_after_commit,
@@ -146,7 +147,7 @@ async def process_proposal(proposal: Proposal) -> None:
     if proposal.status not in CLAIMABLE_STATUSES:
         # Already processing or finished: starting it again changes nothing.
         return
-    committed = False
+    claimed = committed = False
     async with async_session() as session:
         try:
             validate_proposal(proposal)
@@ -155,6 +156,7 @@ async def process_proposal(proposal: Proposal) -> None:
                 if not await claim_for_processing(proposal):
                     await reload_status(proposal)
                     return
+                claimed = True
 
                 participants_wallets = await get_participant_wallets(
                     proposal.participants,
@@ -187,4 +189,5 @@ async def process_proposal(proposal: Proposal) -> None:
             traceback_str = "".join(traceback.format_tb(e.__traceback__))
 
             await session.rollback()
-            await fail_proposal(proposal, f"{traceback_str}\n{type(e)}: {e}")
+            if await may_mark_failed(proposal, claimed=claimed):
+                await fail_proposal(proposal, f"{traceback_str}\n{type(e)}: {e}")
