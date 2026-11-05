@@ -6,8 +6,8 @@ from fastapi_mongo_base.utils.usso_routes import AbstractTenantUSSORouter
 from pymongo.errors import DuplicateKeyError
 from usso.user import UserData
 
-from utils.access import require_creator_or_scope
 from apps.proposal.execution import transfer_lock_key
+from utils.access import require_creator_or_scope
 from utils.lock import lock_keys
 
 from .models import CompoundProposal
