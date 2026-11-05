@@ -16,6 +16,10 @@ from apps.wallet.schemas import (
 from .functions import aempty_delete_wallet
 
 os.environ.setdefault("PLATFORM_WORKSPACE_ID", "platform-workspace")
+# Same values as production, so resource paths are "finance/accounting/<x>"
+# and scope checks in tests behave exactly as they do live.
+os.environ.setdefault("USSO_NAMESPACE", "finance")
+os.environ.setdefault("PROJECT_NAME", "accounting")
 _test_db = os.path.join(
     os.path.dirname(os.path.dirname(__file__)),
     "test_db.sqlite3",

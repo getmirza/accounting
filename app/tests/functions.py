@@ -158,6 +158,8 @@ def empty_delete_wallet(
         if balance.held > 0:
             logging.info("Releasing holds for %s %s", currency, balance.held)
             release_wallet_holds(authenticated_client_sync, wallet_id)
+        if balance.total == 0:
+            continue  # nothing to move back; zero transfers are rejected
         deposit_wallet(
             authenticated_client_sync,
             wallet_id,
@@ -190,6 +192,8 @@ async def aempty_delete_wallet(
         if balance.held > 0:
             logging.info("Releasing holds for %s %s", currency, balance.held)
             await arelease_wallet_holds(authenticated_client, wallet_id)
+        if balance.total == 0:
+            continue  # nothing to move back; zero transfers are rejected
         await adeposit_wallet(
             authenticated_client,
             wallet_id,

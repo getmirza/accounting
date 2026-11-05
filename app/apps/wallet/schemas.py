@@ -174,7 +174,9 @@ class WalletUpdateSchema(BaseModel):
 class WalletTransferSchema(BaseModel):
     """Schema for wallet transfer operations."""
 
-    amount: Decimal
+    # Always positive: deposit adds it, withdraw subtracts it. A negative
+    # deposit would silently turn into a withdrawal and vice versa.
+    amount: Decimal = Field(gt=0)
     currency: Currency = Currency.main_currency()
     treasury_wallet_id: str | None = None
     meta_data: dict | None = None
