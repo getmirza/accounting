@@ -7,6 +7,7 @@ from fastapi_mongo_base.errors import BaseHTTPException, NotFoundError
 from fastapi_mongo_base.utils import bsontools
 
 from apps.hold.models import WalletHold
+from apps.hold.schemas import HoldStatus
 from apps.proposal.models import Proposal
 from apps.proposal.schemas import Participant, ProposalStatus
 
@@ -109,6 +110,53 @@ async def transfer_wallet(
         )
 
 
+async def _balances(
+    wallet_ids: list[str],
+    exclude_hold_ids: dict[str, str] | None = None,
+) -> dict[str, dict[str, BalanceSchema]]:
+    """
+    Balance schemas per wallet from the newest ledger rows.
+
+    `held` is read from the ledger, not summed from holds. A hold listed in
+    `exclude_hold_ids` (one a transfer is about to capture) is left out of
+    `held`, so its amount counts as available to that transfer.
+    """
+    from apps.transaction import repository as ledger
+
+    states, remaining = await asyncio.gather(
+        ledger.get_latest_states_for_wallets(wallet_ids),
+        ledger.get_hold_remaining(list((exclude_hold_ids or {}).values())),
+    )
+    # Keyed by the wallet that named the hold, and only used when the hold
+    # belongs to that same wallet (see WalletHold.can_be_captured_by): naming
+    # another wallet's hold must never unlock that wallet's money.
+    excluded_holds: dict[str, WalletHold] = {}
+    if exclude_hold_ids:
+        holds = await WalletHold.find({
+            "uid": {"$in": list(exclude_hold_ids.values())}
+        }).to_list()
+        by_uid = {h.uid: h for h in holds}
+        excluded_holds = {
+            wallet_id: by_uid[hold_id]
+            for wallet_id, hold_id in exclude_hold_ids.items()
+            if hold_id in by_uid
+        }
+
+    result: dict[str, dict[str, BalanceSchema]] = {}
+    for wallet_id, by_currency in states.items():
+        hold = excluded_holds.get(wallet_id)
+        result[wallet_id] = {}
+        for currency, (total, held) in by_currency.items():
+            if hold is not None and hold.can_be_captured_by(wallet_id, currency):
+                held -= remaining.get(hold.uid, Decimal(0))
+            result[wallet_id][currency] = BalanceSchema(
+                currency=currency,
+                total=total,
+                held=bsontools.decimal_amount(held),
+            )
+    return result
+
+
 async def get_wallet_detail(
     uid: str,
     *,
@@ -116,38 +164,14 @@ async def get_wallet_detail(
     workspace_id: str | None = None,
     exclude_hold_id: str | None = None,
 ) -> WalletDetailSchema | None:
-    """Get detailed wallet information including balance and holds."""
-    from apps.transaction.services import get_balance
-
-    wallet_data, transaction_balances = await asyncio.gather(
-        repository.get_wallet_with_holds(
-            uid,
-            tenant_id,
-            workspace_id,
-            exclude_hold_id,
-        ),
-        get_balance(wallet_id=uid),
+    """Get detailed wallet information including balance and held amounts."""
+    wallet_data, balances = await asyncio.gather(
+        repository.get_wallet_doc(uid, tenant_id, workspace_id),
+        _balances([uid], {uid: exclude_hold_id} if exclude_hold_id else None),
     )
-
     if wallet_data is None:
         return None
-
-    return WalletDetailSchema(
-        **wallet_data,
-        balance={
-            currency: BalanceSchema(
-                currency=currency,
-                total=transaction_balances.get(currency, Decimal(0)),
-                held=bsontools.decimal_amount(
-                    wallet_data.get("hold_amounts_by_currency", {}).get(
-                        currency,
-                        Decimal(0),
-                    ),
-                ),
-            )
-            for currency in transaction_balances
-        },
-    )
+    return WalletDetailSchema(**wallet_data, balance=balances.get(uid, {}))
 
 
 async def get_multiple_wallets_detail(
@@ -158,64 +182,16 @@ async def get_multiple_wallets_detail(
     limit: int = 10,
     **kwargs: object,
 ) -> tuple[list[WalletDetailSchema], int]:
-    """
-    Get wallet details with balance.
-
-    Get latest transaction amount and held amounts for each currency for multiple
-    wallets in a single query.
-
-    Args:
-        tenant_id: Tenant ID
-        exclude_hold_ids: Dictionary mapping wallet_id to exclude_hold_id
-        offset: The offset of the query
-        limit: The limit of the query
-        kwargs: The query parameters from the request
-
-    Returns:
-        List of WalletDetailSchema objects
-    """
-    wallets_with_holds, total_count = await repository.list_wallets_with_holds(
-        tenant_id,
-        exclude_hold_ids,
-        offset,
-        limit,
-        **kwargs,
+    """Get a page of wallets with balances and held amounts from the ledger."""
+    wallets, total_count = await repository.list_wallet_docs(
+        tenant_id, offset, limit, **kwargs
     )
-
-    if not wallets_with_holds:
+    if not wallets:
         return [], 0
-
-    # Extract wallet IDs for balance lookup
-    wallet_ids = [wallet["uid"] for wallet in wallets_with_holds]
-
-    # Get balances for all wallets
-    transaction_balances = await Wallet.get_multiple_wallets_balances(wallet_ids)
-
-    # Create WalletDetailSchema objects
-    wallet_details = []
-    for wallet_data in wallets_with_holds:
-        wallet_balances = transaction_balances.get(wallet_data["uid"], {})
-        hold_amounts_by_currency = wallet_data.get("hold_amounts_by_currency", {})
-
-        # Create balance schema for each currency
-        balance_schemas = {}
-        for currency in wallet_balances:
-            balance_schemas[currency] = BalanceSchema(
-                currency=currency,
-                total=wallet_balances.get(currency, Decimal(0)),
-                held=bsontools.decimal_amount(
-                    hold_amounts_by_currency.get(currency, Decimal(0)),
-                ),
-            )
-
-        # Create WalletDetailSchema
-        wallet_detail = WalletDetailSchema(
-            **wallet_data,
-            balance=balance_schemas,
-        )
-        wallet_details.append(wallet_detail)
-
-    return wallet_details, total_count
+    balances = await _balances([w["uid"] for w in wallets], exclude_hold_ids)
+    return [
+        WalletDetailSchema(**w, balance=balances.get(w["uid"], {})) for w in wallets
+    ], total_count
 
 
 async def get_multiple_wallets_detail_with_holds(
@@ -227,65 +203,26 @@ async def get_multiple_wallets_detail_with_holds(
     **kwargs: object,
 ) -> tuple[list[WalletDetailSchema], list[WalletHold]]:
     """
-    Get wallet details with balance.
+    Wallets with balances, plus the active holds named in `exclude_hold_ids`.
 
-    Get latest transaction amount and held amounts for each currency for multiple
-    wallets in a single query.
-
-    Args:
-        tenant_id: Tenant ID
-        exclude_hold_ids: Dictionary mapping wallet_id to exclude_hold_id
-        offset: The offset of the query
-        limit: The limit of the query
-        kwargs: The query parameters from the request
-
-    Returns:
-        List of WalletDetailSchema objects
+    Used by transfers: a participant that captures a hold sees that hold's
+    remaining amount as available, and gets the hold document back.
     """
-    wallets_with_holds = await repository.list_wallets_with_holds_raw(
-        tenant_id,
-        exclude_hold_ids,
-        offset,
-        limit,
-        **kwargs,
+    wallets, _total = await repository.list_wallet_docs(
+        tenant_id, offset, limit, **kwargs
     )
-    holds = [
-        WalletHold(**hold)
-        for wallet in wallets_with_holds
-        for hold in wallet.get("holds_raw", [])
-    ]
-
-    if not wallets_with_holds:
+    hold_ids = list((exclude_hold_ids or {}).values())
+    holds = (
+        await WalletHold.find({
+            "uid": {"$in": hold_ids},
+            "status": HoldStatus.ACTIVE,
+        }).to_list()
+        if hold_ids
+        else []
+    )
+    if not wallets:
         return [], holds
-
-    # Extract wallet IDs for balance lookup
-    wallet_ids = [wallet["uid"] for wallet in wallets_with_holds]
-
-    # Get balances for all wallets
-    transaction_balances = await Wallet.get_multiple_wallets_balances(wallet_ids)
-
-    # Create WalletDetailSchema objects
-    wallet_details = []
-    for wallet_data in wallets_with_holds:
-        wallet_balances = transaction_balances.get(wallet_data["uid"], {})
-        hold_amounts_by_currency = wallet_data.get("hold_amounts_by_currency", {})
-
-        # Create balance schema for each currency
-        balance_schemas = {}
-        for currency in wallet_balances:
-            balance_schemas[currency] = BalanceSchema(
-                currency=currency,
-                total=wallet_balances.get(currency, Decimal(0)),
-                held=bsontools.decimal_amount(
-                    hold_amounts_by_currency.get(currency, Decimal(0)),
-                ),
-            )
-
-        # Create WalletDetailSchema
-        wallet_detail = WalletDetailSchema(
-            **wallet_data,
-            balance=balance_schemas,
-        )
-        wallet_details.append(wallet_detail)
-
-    return wallet_details, holds
+    balances = await _balances([w["uid"] for w in wallets], exclude_hold_ids)
+    return [
+        WalletDetailSchema(**w, balance=balances.get(w["uid"], {})) for w in wallets
+    ], holds

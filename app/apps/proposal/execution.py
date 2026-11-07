@@ -152,11 +152,30 @@ async def reload_status(transfer: Transfer) -> None:
 
 
 def check_hold_captures(participants: Iterable[ParticipantWallet]) -> None:
-    """Refuse a debit larger than its hold before anything is written."""
+    """
+    Refuse a bad capture before anything is written.
+
+    A capture must be a debit no larger than what the hold still reserves in
+    the ledger. A credit "into" a hold would grow it without a balance check.
+    A hold may be named only once per transfer (across all legs): two
+    captures of one hold would each pass alone and together overdraw it.
+    """
+    captured: set[str] = set()
     for participant in participants:
-        hold = participant.hold
-        if hold is not None and -participant.amount > hold.amount:
-            raise HoldReleaseError(str(hold.amount), str(-participant.amount))
+        if participant.hold is None:
+            continue
+        if participant.hold.uid in captured:
+            raise HoldReleaseError(str(participant.hold_remaining), "captured twice")
+        captured.add(participant.hold.uid)
+        if participant.amount >= 0 or -participant.amount > participant.hold_remaining:
+            raise HoldReleaseError(
+                str(participant.hold_remaining), str(-participant.amount)
+            )
+
+
+def held_change(participant: ParticipantWallet) -> Decimal:
+    """How a participant's row moves `held`: a capture lowers it by the debit."""
+    return participant.amount if participant.hold is not None else Decimal(0)
 
 
 async def release_holds_after_commit(

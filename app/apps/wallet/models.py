@@ -79,15 +79,12 @@ class Wallet(schemas.WalletSchema, TenantWorkspaceEntity):
         exclude_hold_id: str | None = None,
         **kwargs: object,
     ) -> Decimal:
-        """Get the total held amount for this wallet with optional filters."""
-        from apps.hold.services import get_held_amount
-
-        return await get_held_amount(
-            wallet_id=self.uid,
-            currency=currency,
-            status=status,
-            exclude_hold_id=exclude_hold_id,
-            **kwargs,
+        """Held amount of one currency, from the newest ledger row."""
+        held = await self.get_held_amounts()
+        return (
+            held.get(str(currency), Decimal(0))
+            if currency
+            else sum(held.values(), Decimal(0))
         )
 
     async def get_held_amounts(
@@ -96,15 +93,11 @@ class Wallet(schemas.WalletSchema, TenantWorkspaceEntity):
         exclude_hold_id: str | None = None,
         **kwargs: object,
     ) -> dict[str, Decimal]:
-        """Get held amounts for all currencies in this wallet with optional filters."""
-        from apps.hold.services import get_held_amounts
+        """Held amount per currency, from the newest ledger rows (not summed holds)."""
+        from apps.transaction.repository import get_latest_states_for_wallets
 
-        return await get_held_amounts(
-            wallet_id=self.uid,
-            status=status,
-            exclude_hold_id=exclude_hold_id,
-            **kwargs,
-        )
+        states = await get_latest_states_for_wallets([self.uid])
+        return {cur: held for cur, (_balance, held) in states.get(self.uid, {}).items()}
 
     @classmethod
     async def get_multiple_wallets_held_amounts(
@@ -173,6 +166,7 @@ class Wallet(schemas.WalletSchema, TenantWorkspaceEntity):
             uid_in=wallet_ids,
             tenant_id=tenant_id,
             exclude_hold_ids=exclude_hold_ids,
+            limit=max(len(wallet_ids), 1),
         )
 
     @classmethod
@@ -202,4 +196,5 @@ class Wallet(schemas.WalletSchema, TenantWorkspaceEntity):
             uid_in=wallet_ids,
             tenant_id=tenant_id,
             exclude_hold_ids=exclude_hold_ids,
+            limit=max(len(wallet_ids), 1),
         )

@@ -4,6 +4,7 @@ from datetime import datetime
 
 import fastapi
 from fastapi import Query, Request
+from fastapi_mongo_base.errors import BadRequestError
 from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils.usso_routes import AbstractWorkspaceUSSORouter
 
@@ -11,7 +12,7 @@ from apps.wallet.models import Wallet
 from apps.wallet.routes import WalletRouter
 from server.config import Settings
 
-from . import models, schemas, services
+from . import ledger, models, schemas
 
 
 class WalletHoldRouter(AbstractWorkspaceUSSORouter):
@@ -102,12 +103,13 @@ class WalletHoldRouter(AbstractWorkspaceUSSORouter):
             filter_data=data.model_dump(exclude_none=True),
         )
 
-        item = await services.create_hold(
-            data,
-            tenant_id=user.tenant_id,
-            wallet_id=wallet_id,
-            workspace_id=wallet.workspace_id,
-            wallet=wallet,
+        item = await ledger.place_hold(
+            models.WalletHold(
+                **data.model_dump(),
+                tenant_id=user.tenant_id,
+                wallet_id=wallet_id,
+                workspace_id=wallet.workspace_id,
+            )
         )
         return self.create_response_schema(**item.model_dump())
 
@@ -135,7 +137,32 @@ class WalletHoldRouter(AbstractWorkspaceUSSORouter):
             filter_data=data.model_dump(exclude_none=True),
         )
 
-        item = await self.model.update_item(item, data.model_dump(exclude_none=True))
+        changes = data.model_dump(exclude_none=True)
+        new_status = changes.pop("status", None)
+        if new_status is not None and new_status != item.status:
+            if new_status == schemas.HoldStatus.ACTIVE:
+                # Re-activating would reserve money again without a balance
+                # check; place a new hold instead.
+                raise BadRequestError(
+                    error_code="hold_not_reactivatable",
+                    detail="A closed hold cannot be made active again",
+                    message={
+                        "en": "A closed hold cannot be made active again.",
+                        "fa": "بلوکه‌ی بسته‌شده دوباره فعال نمی‌شود.",
+                    },
+                )
+            if item.status != schemas.HoldStatus.ACTIVE:
+                raise BadRequestError(
+                    error_code="hold_already_closed",
+                    detail=f"Hold is already {item.status}",
+                    message={
+                        "en": "This hold is already closed.",
+                        "fa": "این بلوکه قبلاً بسته شده است.",
+                    },
+                )
+            item = await ledger.close_hold(item, schemas.HoldStatus(new_status))
+        if changes:
+            item = await self.model.update_item(item, changes)
         return self.create_response_schema(**item.model_dump())
 
 

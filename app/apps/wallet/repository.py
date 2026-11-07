@@ -165,3 +165,26 @@ async def list_wallets_with_holds_raw(
         _hold_amounts_field(),
     ]
     return await Wallet.aggregate(pipeline).to_list()
+
+
+async def get_wallet_doc(
+    uid: str, tenant_id: str, workspace_id: str | None
+) -> dict | None:
+    """Return one raw wallet document (held amounts now come from the ledger)."""
+    base_query = Wallet.get_queryset(
+        workspace_id=workspace_id, tenant_id=tenant_id, uid=uid
+    )
+    result = await Wallet.find(base_query).limit(1).to_list()
+    return result[0].model_dump() if result else None
+
+
+async def list_wallet_docs(
+    tenant_id: str, offset: int, limit: int, **filters: object
+) -> tuple[list[dict], int]:
+    """Return a page of raw wallet documents and the total count."""
+    base_query = Wallet.get_queryset(tenant_id=tenant_id, **filters)
+    wallets, total = await asyncio.gather(
+        Wallet.find(base_query).skip(offset).limit(limit).to_list(),
+        Wallet.find(base_query).count(),
+    )
+    return [w.model_dump() for w in wallets], total

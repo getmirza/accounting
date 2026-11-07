@@ -7,7 +7,9 @@ import pytest
 import pytest_asyncio
 from fastapi_mongo_base.utils import timezone
 
+from apps.hold.ledger import close_hold, place_hold
 from apps.hold.models import WalletHold
+from apps.hold.schemas import HoldStatus
 from apps.transaction.models import Transaction
 from apps.wallet import services
 from apps.wallet.models import Wallet
@@ -56,7 +58,7 @@ async def deposit(wallet: Wallet) -> AsyncGenerator[Transaction]:
 @pytest_asyncio.fixture(scope="module")
 async def hold(wallet: Wallet) -> AsyncGenerator[WalletHold]:
     """Create a test wallet hold."""
-    hold = await WalletHold(**{
+    hold = await place_hold(WalletHold(**{
         "uid": "h1",
         "tenant_id": "test_tenant",
         "workspace_id": "test_user1",
@@ -65,9 +67,10 @@ async def hold(wallet: Wallet) -> AsyncGenerator[WalletHold]:
         "currency": "USD",
         "description": "hold",
         "expires_at": datetime.now(timezone.tz) + timedelta(days=1),
-    }).save()
+    }))
     assert not hold.is_expired()
     yield hold
+    await close_hold(hold, HoldStatus.RELEASED)
     await WalletHold.delete_item(hold)
 
 
@@ -113,7 +116,7 @@ async def deposit2(wallet2: Wallet) -> AsyncGenerator[Transaction]:
 @pytest_asyncio.fixture(scope="module")
 async def hold2(wallet2: Wallet) -> AsyncGenerator[WalletHold]:
     """Create a test wallet hold for wallet2."""
-    hold = await WalletHold(**{
+    hold = await place_hold(WalletHold(**{
         "uid": "h2",
         "tenant_id": "test_tenant",
         "workspace_id": "test_user2",
@@ -121,8 +124,9 @@ async def hold2(wallet2: Wallet) -> AsyncGenerator[WalletHold]:
         "amount": 50,
         "currency": "USD",
         "description": "hold",
-    }).save()
+    }))
     yield hold
+    await close_hold(hold, HoldStatus.RELEASED)
     await WalletHold.delete_item(hold)
 
 

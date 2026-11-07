@@ -17,6 +17,7 @@ from .execution import (
     CLAIMABLE_STATUSES,
     check_hold_captures,
     claim_for_processing,
+    held_change,
     mark_completed,
     may_mark_failed,
     release_holds_after_commit,
@@ -62,6 +63,7 @@ async def write_ledger_rows(
     async with session.begin():
         meta_data = proposal.meta_data or {}
         balances: dict[str, Decimal] = {}
+        helds: dict[str, Decimal] = {}
 
         latest_transaction = await Transaction.get_latest_transaction(
             proposal.tenant_id,
@@ -73,6 +75,8 @@ async def write_ledger_rows(
             # A default, not `or`: a running balance of exactly 0 is real.
             current = balances.get(uid, participant.total)
             new_balance = (current + participant.amount).normalize()
+            change = held_change(participant)
+            new_held = (helds.get(uid, participant.held) + change).normalize()
 
             transaction_data = TransactionData(
                 tenant_id=tenant_id,
@@ -85,6 +89,9 @@ async def write_ledger_rows(
                 balance=new_balance,
                 label=participant.label,
                 description=proposal.description,
+                hold_id=participant.hold.uid if participant.hold else None,
+                held_change=change,
+                held=new_held,
             )
             transaction_schema = TransactionSchema(
                 **transaction_data.model_dump(),
@@ -102,6 +109,7 @@ async def write_ledger_rows(
                 ),
             )
             balances[uid] = new_balance
+            helds[uid] = new_held
             transaction_repository.add(session, transaction)
 
 

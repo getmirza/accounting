@@ -14,6 +14,7 @@ from apps.proposal.execution import (
     CLAIMABLE_STATUSES,
     check_hold_captures,
     claim_for_processing,
+    held_change,
     mark_completed,
     may_mark_failed,
     release_holds_after_commit,
@@ -109,12 +110,17 @@ async def _write_all_legs(
         )
         previous_chain_hash = latest_transaction.chain_sig if latest_transaction else ""
         balances: dict[tuple[str, str], Decimal] = {}
+        helds: dict[tuple[str, str], Decimal] = {}
 
         for leg, participants_wallets in all_leg_wallets:
             for participant in participants_wallets:
                 balance_key = (participant.wallet.uid, leg.currency)
                 current_balance = balances.get(balance_key, participant.total)
                 new_balance = (current_balance + participant.amount).normalize()
+                change = held_change(participant)
+                new_held = (
+                    helds.get(balance_key, participant.held) + change
+                ).normalize()
 
                 transaction_data = TransactionData(
                     tenant_id=proposal.tenant_id,
@@ -127,6 +133,9 @@ async def _write_all_legs(
                     balance=new_balance,
                     label=participant.label,
                     description=proposal.description,
+                    hold_id=participant.hold.uid if participant.hold else None,
+                    held_change=change,
+                    held=new_held,
                 )
                 transaction_schema = TransactionSchema(
                     **transaction_data.model_dump(),
@@ -143,6 +152,7 @@ async def _write_all_legs(
                     ),
                 )
                 balances[balance_key] = new_balance
+                helds[balance_key] = new_held
 
 
 async def _attach_notes(

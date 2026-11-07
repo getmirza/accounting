@@ -22,6 +22,10 @@ class TransactionData(TenantWorkspaceEntitySchema):
     label: str | None = None
     description: str | None = None
     note: str | None = None
+    kind: str = "transfer"
+    hold_id: str | None = None
+    held_change: Decimal = Decimal(0)
+    held: Decimal | None = None
 
     def get_tx_sig(self) -> str:
         """Get transaction signature."""

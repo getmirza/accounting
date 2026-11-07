@@ -12,6 +12,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from core.enums import TransactionDirection
 
+TRANSFER_KIND = "transfer"
+HOLD_KIND = "hold"
+
 
 class Transaction(TenantWorkspaceEntitySQL, ImmutableMixin):
     """Transaction model."""
@@ -23,6 +26,14 @@ class Transaction(TenantWorkspaceEntitySQL, ImmutableMixin):
     balance: Mapped[Decimal]
     label: Mapped[str | None]
     description: Mapped[str | None]
+    # Held amounts live in the ledger (docs/finance/HELD_LEDGER_2026-11.md):
+    # "hold" rows move only `held`; transfer rows may capture a hold.
+    kind: Mapped[str] = mapped_column(
+        default=TRANSFER_KIND, server_default=TRANSFER_KIND, index=True
+    )
+    hold_id: Mapped[str | None] = mapped_column(default=None, index=True)
+    held_change: Mapped[Decimal] = mapped_column(default=Decimal(0), server_default="0")
+    held: Mapped[Decimal | None] = mapped_column(default=None)
 
     tx_sig: Mapped[str] = mapped_column(index=True)
     chain_sig: Mapped[str] = mapped_column(index=True)
@@ -30,10 +41,13 @@ class Transaction(TenantWorkspaceEntitySQL, ImmutableMixin):
     @classmethod
     def _build_extra_filters(cls, **kwargs: object) -> list:
         direction = kwargs.pop("direction", None)
+        include_holds = bool(kwargs.pop("include_holds", False))
         amount_from = kwargs.pop("amount_from", None)
         amount_to = kwargs.pop("amount_to", None)
 
         extra_filters: list = []
+        if not include_holds:
+            extra_filters.append(cls.kind != HOLD_KIND)
         if direction == TransactionDirection.DEPOSIT:
             extra_filters.append(cls.amount > 0)
         elif direction == TransactionDirection.WITHDRAW:
