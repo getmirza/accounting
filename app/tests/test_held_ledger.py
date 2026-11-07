@@ -259,3 +259,109 @@ async def test_non_positive_hold_is_rejected(
     response = await _hold(authenticated_client, wallet, amount)
     assert 400 <= response.status_code < 500
     assert await _balance(authenticated_client, wallet) == (Decimal(0), Decimal(1000))
+
+
+async def _propose(client: httpx.AsyncClient, participants: list[dict]) -> dict:
+    amount = sum(Decimal(p["amount"]) for p in participants if Decimal(p["amount"]) > 0)
+    response = await client.post(
+        "/proposals",
+        json={"amount": str(amount), "currency": CURRENCY, "participants": participants},
+    )
+    return response.json()
+
+
+@pytest.mark.asyncio
+async def test_one_hold_cannot_be_captured_twice_in_one_transfer(
+    authenticated_client: httpx.AsyncClient, wallet: str, other_wallet: str
+) -> None:
+    """Review finding 1: two -80 captures of a 100 hold must be refused."""
+    hold = (await _hold(authenticated_client, wallet, "100")).json()
+    result = await _propose(
+        authenticated_client,
+        [
+            {"wallet_id": wallet, "amount": "-80", "hold_id": hold["uid"]},
+            {"wallet_id": wallet, "amount": "-80", "hold_id": hold["uid"]},
+            {"wallet_id": other_wallet, "amount": "160"},
+        ],
+    )
+    assert result["status"] == "error"
+    assert await _balance(authenticated_client, wallet) == (Decimal(100), Decimal(900))
+
+
+@pytest.mark.asyncio
+async def test_a_hold_named_on_another_wallet_frees_nothing(
+    authenticated_client: httpx.AsyncClient, wallet: str, other_wallet: str
+) -> None:
+    """Review finding 2: naming W's hold on the receiver must not unlock W."""
+    hold = (await _hold(authenticated_client, wallet, "1000")).json()
+    result = await _propose(
+        authenticated_client,
+        [
+            {"wallet_id": wallet, "amount": "-1000"},
+            {"wallet_id": other_wallet, "amount": "1000", "hold_id": hold["uid"]},
+        ],
+    )
+    assert result["status"] == "error"
+    assert await _balance(authenticated_client, wallet) == (Decimal(1000), Decimal(0))
+
+
+@pytest.mark.asyncio
+async def test_an_expired_hold_cannot_be_captured(
+    authenticated_client: httpx.AsyncClient, wallet: str, other_wallet: str
+) -> None:
+    """Review: before the sweep closes it, an expired hold frees nothing."""
+    hold = (await _hold(authenticated_client, wallet, "1000")).json()
+    await WalletHold.get_pymongo_collection().update_one(
+        {"uid": hold["uid"]},
+        {"$set": {"expires_at": datetime.now(UTC) - timedelta(minutes=1)}},
+    )
+    result = await _propose(
+        authenticated_client,
+        [
+            {"wallet_id": wallet, "amount": "-500", "hold_id": hold["uid"]},
+            {"wallet_id": other_wallet, "amount": "500"},
+        ],
+    )
+    assert result["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_startup_reconcile_repairs_held_lost_by_an_old_version(
+    authenticated_client: httpx.AsyncClient, wallet: str, other_wallet: str
+) -> None:
+    """Review finding 3: a transfer row written without `held` (old code after a
+    rollback) is corrected by the startup reconcile."""
+    from apps.hold.ledger import backfill_hold_rows
+
+    await _hold(authenticated_client, wallet, "300")
+    # The old code wrote transfer rows with held NULL; simulate one.
+    async with async_session() as session, session.begin():
+        newest = (
+            await session.execute(
+                select(Transaction)
+                .where(Transaction.wallet_id == wallet)
+                .order_by(Transaction.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one()
+        session.add(
+            Transaction(
+                uid=uuid.uuid4().hex,
+                tenant_id=newest.tenant_id,
+                workspace_id=newest.workspace_id,
+                proposal_id="old-code",
+                wallet_id=wallet,
+                amount=Decimal(-100),
+                currency=CURRENCY,
+                balance=newest.balance - 100,
+                tx_sig="x",
+                chain_sig="x",
+                held=None,
+            )
+        )
+    assert (await _balance(authenticated_client, wallet))[0] == Decimal(0)
+
+    await backfill_hold_rows()
+    assert await _balance(authenticated_client, wallet) == (Decimal(300), Decimal(600))
+    await backfill_hold_rows()
+    assert await _balance(authenticated_client, wallet) == (Decimal(300), Decimal(600))
