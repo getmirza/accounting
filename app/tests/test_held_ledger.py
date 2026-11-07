@@ -376,7 +376,7 @@ async def test_startup_reconcile_repairs_held_lost_by_an_old_version(
 
 
 async def _held_matches_holds(wallet_id: str) -> bool:
-    """The newest row's held equals what the wallet's active holds reserve."""
+    """Tell whether the newest row's held equals what active holds reserve."""
     from apps.transaction import repository
 
     states = await repository.get_latest_states_for_wallets([wallet_id])
