@@ -14,6 +14,7 @@ the ledger is the truth for amounts.
 """
 
 import asyncio
+import contextlib
 import logging
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -95,13 +96,19 @@ async def place_hold(hold: WalletHold) -> WalletHold:
         raise BadRequestError(
             error_code="invalid_hold_amount",
             detail="Hold amount must be positive",
-            message={"en": "Hold amount must be positive.", "fa": "مبلغ بلوکه باید مثبت باشد."},
+            message={
+                "en": "Hold amount must be positive.",
+                "fa": "مبلغ بلوکه باید مثبت باشد.",
+            },
         )
     if hold.status != HoldStatus.ACTIVE:
         raise BadRequestError(
             error_code="invalid_hold_status",
             detail="A new hold must be active",
-            message={"en": "A new hold must be active.", "fa": "بلوکه‌ی تازه باید فعال باشد."},
+            message={
+                "en": "A new hold must be active.",
+                "fa": "بلوکه‌ی تازه باید فعال باشد.",
+            },
         )
     async with _lock(hold):
         balance, held = await _state(hold.wallet_id, hold.currency)
@@ -136,7 +143,9 @@ async def close_hold(hold: WalletHold, status: HoldStatus) -> WalletHold:
     Safe to repeat: a second call finds nothing remaining and writes no row.
     """
     async with _lock(hold):
-        remaining = (await ledger.get_hold_remaining([hold.uid])).get(hold.uid, Decimal(0))
+        remaining = (await ledger.get_hold_remaining([hold.uid])).get(
+            hold.uid, Decimal(0)
+        )
         if remaining > 0:
             await _write_hold_row(hold, -remaining, str(status))
         hold.status = status
@@ -196,7 +205,5 @@ async def run_hold_sweeper(stop: asyncio.Event) -> None:
             await expire_due_holds()
         except Exception:
             logger.exception("hold sweep failed")
-        try:
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=SWEEP_INTERVAL_SECONDS)
-        except TimeoutError:
-            pass

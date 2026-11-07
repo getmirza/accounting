@@ -108,9 +108,13 @@ async def get_participant_wallets(
 def _hold_for(
     p: Participant, holds: dict[str, WalletHold], currency: str
 ) -> WalletHold | None:
-    """The active hold this participant captures, if it is in this currency."""
+    """Return the active hold this participant captures in this currency, if any."""
     hold = holds.get(p.hold_id) if p.hold_id else None
-    if hold is None or hold.wallet_id != p.wallet_id or str(hold.currency) != str(currency):
+    if (
+        hold is None
+        or hold.wallet_id != p.wallet_id
+        or str(hold.currency) != str(currency)
+    ):
         return None
     return hold
 

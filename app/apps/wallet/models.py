@@ -81,7 +81,11 @@ class Wallet(schemas.WalletSchema, TenantWorkspaceEntity):
     ) -> Decimal:
         """Held amount of one currency, from the newest ledger row."""
         held = await self.get_held_amounts()
-        return held.get(str(currency), Decimal(0)) if currency else sum(held.values(), Decimal(0))
+        return (
+            held.get(str(currency), Decimal(0))
+            if currency
+            else sum(held.values(), Decimal(0))
+        )
 
     async def get_held_amounts(
         self,

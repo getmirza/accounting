@@ -46,13 +46,17 @@ async def other_wallet(authenticated_client: httpx.AsyncClient) -> str:
     ).json()["uid"]
 
 
-async def _balance(client: httpx.AsyncClient, wallet_id: str) -> tuple[Decimal, Decimal]:
+async def _balance(
+    client: httpx.AsyncClient, wallet_id: str
+) -> tuple[Decimal, Decimal]:
     """Return (held, available) for the test currency."""
     balance = (await functions.aget_wallet(client, wallet_id)).balance.get(CURRENCY)
     return balance.held, balance.available
 
 
-async def _hold(client: httpx.AsyncClient, wallet_id: str, amount: str) -> httpx.Response:
+async def _hold(
+    client: httpx.AsyncClient, wallet_id: str, amount: str
+) -> httpx.Response:
     return await client.post(
         functions.hold_url(wallet_id),
         json={"currency": CURRENCY, "amount": amount, "status": "active"},
@@ -183,7 +187,9 @@ async def test_backfill_records_old_active_holds_once(
 
     old = await WalletHold.create_item({
         "tenant_id": "test_tenant",
-        "workspace_id": (await functions.aget_wallet(authenticated_client, wallet)).workspace_id,
+        "workspace_id": (
+            await functions.aget_wallet(authenticated_client, wallet)
+        ).workspace_id,
         "wallet_id": wallet,
         "currency": CURRENCY,
         "amount": Decimal(250),
@@ -219,9 +225,9 @@ async def test_transaction_list_hides_hold_rows(
 ) -> None:
     """Check 8."""
     await _hold(authenticated_client, wallet, "300")
-    listed = (
-        await authenticated_client.get(f"/wallets/{wallet}/transactions")
-    ).json()["items"]
+    listed = (await authenticated_client.get(f"/wallets/{wallet}/transactions")).json()[
+        "items"
+    ]
     assert listed and all(Decimal(str(i["amount"])) != 0 for i in listed)
     with_holds = (
         await authenticated_client.get(

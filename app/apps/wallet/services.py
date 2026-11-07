@@ -129,9 +129,9 @@ async def _balances(
     )
     excluded_holds: dict[str, WalletHold] = {}
     if exclude_hold_ids:
-        holds = await WalletHold.find(
-            {"uid": {"$in": list(exclude_hold_ids.values())}}
-        ).to_list()
+        holds = await WalletHold.find({
+            "uid": {"$in": list(exclude_hold_ids.values())}
+        }).to_list()
         excluded_holds = {h.wallet_id: h for h in holds}
 
     result: dict[str, dict[str, BalanceSchema]] = {}
@@ -205,9 +205,10 @@ async def get_multiple_wallets_detail_with_holds(
     )
     hold_ids = list((exclude_hold_ids or {}).values())
     holds = (
-        await WalletHold.find(
-            {"uid": {"$in": hold_ids}, "status": HoldStatus.ACTIVE}
-        ).to_list()
+        await WalletHold.find({
+            "uid": {"$in": hold_ids},
+            "status": HoldStatus.ACTIVE,
+        }).to_list()
         if hold_ids
         else []
     )

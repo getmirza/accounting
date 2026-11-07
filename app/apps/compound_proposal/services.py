@@ -118,7 +118,9 @@ async def _write_all_legs(
                 current_balance = balances.get(balance_key, participant.total)
                 new_balance = (current_balance + participant.amount).normalize()
                 change = held_change(participant)
-                new_held = (helds.get(balance_key, participant.held) + change).normalize()
+                new_held = (
+                    helds.get(balance_key, participant.held) + change
+                ).normalize()
 
                 transaction_data = TransactionData(
                     tenant_id=proposal.tenant_id,
