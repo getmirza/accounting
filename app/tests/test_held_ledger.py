@@ -83,9 +83,24 @@ async def test_hold_raises_held_and_lowers_available(
 
 @pytest.mark.asyncio
 async def test_concurrent_holds_cannot_exceed_balance(
-    authenticated_client: httpx.AsyncClient, wallet: str
+    authenticated_client: httpx.AsyncClient,
+    wallet: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check 2: two 600 holds on 1000 at once; only one may pass."""
+    from apps.transaction import repository
+
+    def slow(read: object) -> object:
+        async def wrapper(*args: object, **kwargs: object) -> object:
+            result = await read(*args, **kwargs)  # type: ignore[operator]
+            await asyncio.sleep(0.05)  # both requests read before either writes
+            return result
+
+        return wrapper
+
+    for name in ("get_latest_balance", "get_latest_states_for_wallets"):
+        monkeypatch.setattr(repository, name, slow(getattr(repository, name)))
+
     first, second = await asyncio.gather(
         _hold(authenticated_client, wallet, "600"),
         _hold(authenticated_client, wallet, "600"),
