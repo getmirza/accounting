@@ -99,7 +99,8 @@ async def test_concurrent_holds_cannot_exceed_balance(
         return wrapper
 
     for name in ("get_latest_balance", "get_latest_states_for_wallets"):
-        monkeypatch.setattr(repository, name, slow(getattr(repository, name)))
+        if hasattr(repository, name):  # the first is the old read path
+            monkeypatch.setattr(repository, name, slow(getattr(repository, name)))
 
     first, second = await asyncio.gather(
         _hold(authenticated_client, wallet, "600"),
