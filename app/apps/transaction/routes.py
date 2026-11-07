@@ -84,12 +84,14 @@ class TransactionRouter(AbstractWorkspaceUSSORouter):
         direction: TransactionDirection | None = None,
         amount_from: Decimal | None = None,
         amount_to: Decimal | None = None,
+        include_holds: bool = False,
     ) -> PaginatedResponse[TransactionSchema]:
-        """List transactions with pagination."""
+        """List transactions; hold rows (amount 0) only when asked for."""
         return await self._list_items(
             request=request,
             offset=offset,
             limit=limit,
+            include_holds=include_holds,
             **self._list_filter_kwargs(
                 currency=currency,
                 created_at_from=created_at_from,
@@ -249,12 +251,14 @@ class TransactionWRouter(TransactionRouter):
         direction: TransactionDirection | None = None,
         amount_from: Decimal | None = None,
         amount_to: Decimal | None = None,
+        include_holds: bool = False,
     ) -> PaginatedResponse:
-        """List transactions for a specific wallet."""
+        """List a wallet's transactions; hold rows only when asked for."""
         return await self._list_items(
             request,
             offset=offset,
             limit=limit,
+            include_holds=include_holds,
             **self._list_filter_kwargs(
                 currency=currency,
                 created_at_from=created_at_from,

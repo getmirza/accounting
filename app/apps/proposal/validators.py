@@ -31,6 +31,10 @@ class ParticipantWallet(BaseModel):
     available: Decimal
     hold: WalletHold | None = None
     currency: Currency
+    # Held amount on the newest ledger row (all holds), and what the captured
+    # hold still reserves; a capture lowers both in the transfer's own row.
+    held: Decimal = Decimal(0)
+    hold_remaining: Decimal = Decimal(0)
 
 
 def participant_validator(
@@ -54,8 +58,11 @@ async def get_participant_wallets(
         exclude_hold_ids={p.wallet_id: p.hold_id for p in participants if p.hold_id},
     )
 
+    from apps.transaction.repository import get_hold_remaining
+
     wallet_dict = {w.uid: w for w in wallets}
-    hold_dict = {h.wallet_id: h for h in holds}
+    hold_dict = {h.uid: h for h in holds}
+    remaining = await get_hold_remaining(list(hold_dict))
 
     # Ensure every participant's wallet was found. A missing wallet means the
     # wallet_id is invalid, belongs to another tenant, or was deleted — raise a
@@ -89,11 +96,46 @@ async def get_participant_wallets(
                 if wallet_dict[p.wallet_id].balance.get(currency)
                 else Decimal(0)
             ),
-            hold=hold_dict.get(p.wallet_id),
+            hold=_hold_for(p, hold_dict, currency),
             currency=currency,
+            held=_raw_held(wallet_dict[p.wallet_id], p, hold_dict, remaining, currency),
+            hold_remaining=_remaining_for(p, hold_dict, remaining, currency),
         )
         for p in participants
     ]
+
+
+def _hold_for(
+    p: Participant, holds: dict[str, WalletHold], currency: str
+) -> WalletHold | None:
+    """The active hold this participant captures, if it is in this currency."""
+    hold = holds.get(p.hold_id) if p.hold_id else None
+    if hold is None or hold.wallet_id != p.wallet_id or str(hold.currency) != str(currency):
+        return None
+    return hold
+
+
+def _remaining_for(
+    p: Participant,
+    holds: dict[str, WalletHold],
+    remaining: dict[str, Decimal],
+    currency: str,
+) -> Decimal:
+    hold = _hold_for(p, holds, currency)
+    return remaining.get(hold.uid, Decimal(0)) if hold else Decimal(0)
+
+
+def _raw_held(
+    wallet: WalletDetailSchema,
+    p: Participant,
+    holds: dict[str, WalletHold],
+    remaining: dict[str, Decimal],
+    currency: str,
+) -> Decimal:
+    """Held on the newest row; the wallet detail left the captured hold out."""
+    balance = wallet.balance.get(currency)
+    shown = balance.held if balance else Decimal(0)
+    return shown + _remaining_for(p, holds, remaining, currency)
 
 
 def validate_wallets(
