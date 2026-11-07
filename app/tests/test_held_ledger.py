@@ -372,3 +372,80 @@ async def test_startup_reconcile_repairs_held_lost_by_an_old_version(
     assert await _balance(authenticated_client, wallet) == (Decimal(300), Decimal(600))
     await backfill_hold_rows()
     assert await _balance(authenticated_client, wallet) == (Decimal(300), Decimal(600))
+
+
+async def _held_matches_holds(wallet_id: str) -> bool:
+    """The newest row's held equals what the wallet's active holds reserve."""
+    from apps.transaction import repository
+
+    states = await repository.get_latest_states_for_wallets([wallet_id])
+    _balance, held = states[wallet_id][CURRENCY]
+    holds = await WalletHold.find({"wallet_id": wallet_id, "status": "active"}).to_list()
+    remaining = await repository.get_hold_remaining([h.uid for h in holds])
+    return held == sum(remaining.values(), Decimal(0))
+
+
+@pytest.mark.asyncio
+async def test_wallet_twice_with_a_capture_on_one_line_keeps_held_right(
+    authenticated_client: httpx.AsyncClient, wallet: str, other_wallet: str
+) -> None:
+    """Second review, finding 1: a plain debit next to a capture on one wallet."""
+    hold = (await _hold(authenticated_client, wallet, "300")).json()
+    result = await _propose(
+        authenticated_client,
+        [
+            {"wallet_id": wallet, "amount": "-300"},
+            {"wallet_id": wallet, "amount": "-300", "hold_id": hold["uid"]},
+            {"wallet_id": other_wallet, "amount": "600"},
+        ],
+    )
+    assert result["status"] == "completed", result
+    assert await _balance(authenticated_client, wallet) == (Decimal(0), Decimal(400))
+    assert await _held_matches_holds(wallet)
+
+
+@pytest.mark.asyncio
+async def test_two_holds_of_one_wallet_in_one_transfer(
+    authenticated_client: httpx.AsyncClient, wallet: str, other_wallet: str
+) -> None:
+    """Second review, finding 1: both holds are captured, none is ignored."""
+    h1 = (await _hold(authenticated_client, wallet, "300")).json()
+    h2 = (await _hold(authenticated_client, wallet, "300")).json()
+    result = await _propose(
+        authenticated_client,
+        [
+            {"wallet_id": wallet, "amount": "-300", "hold_id": h1["uid"]},
+            {"wallet_id": wallet, "amount": "-300", "hold_id": h2["uid"]},
+            {"wallet_id": other_wallet, "amount": "600"},
+        ],
+    )
+    assert result["status"] == "completed", result
+    assert await _balance(authenticated_client, wallet) == (Decimal(0), Decimal(400))
+    assert await _held_matches_holds(wallet)
+
+
+@pytest.mark.asyncio
+async def test_hold_expiring_during_a_transfer_keeps_held_right(
+    authenticated_client: httpx.AsyncClient,
+    wallet: str,
+    other_wallet: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Second review, finding 2: the hold expires between two checks."""
+    hold = (await _hold(authenticated_client, wallet, "1000")).json()
+    calls = {"n": 0}
+
+    def flips(self: WalletHold, *args: object, **kwargs: object) -> bool:
+        calls["n"] += 1
+        return calls["n"] > 1  # alive at the first look, expired after
+
+    monkeypatch.setattr(WalletHold, "is_expired", flips)
+    await _propose(
+        authenticated_client,
+        [
+            {"wallet_id": wallet, "amount": "-1000", "hold_id": hold["uid"]},
+            {"wallet_id": other_wallet, "amount": "1000"},
+        ],
+    )
+    monkeypatch.undo()
+    assert await _held_matches_holds(wallet)
