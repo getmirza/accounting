@@ -54,6 +54,7 @@ class Account:
 
     @classmethod
     def of(cls, hold: WalletHold) -> "Account":
+        """Return the account a hold reserves money in."""
         return cls(hold.tenant_id, hold.workspace_id, hold.wallet_id, str(hold.currency))
 
 
@@ -223,39 +224,9 @@ async def backfill_hold_rows() -> int:
     the rest continue; a failure of the whole pass raises, so the service
     does not start with held amounts it could not check.
     """
-    written = 0
     active = await WalletHold.find({"status": HoldStatus.ACTIVE}).to_list()
-    active_by_uid = {h.uid: h for h in active}
-
-    # 1. Closed holds still reserving money.
-    open_amounts = await ledger.get_open_hold_amounts()
-    stray = [uid for uid in open_amounts if uid not in active_by_uid]
-    for hold in await WalletHold.find({"uid": {"$in": stray}}).to_list():
-        try:
-            await close_hold(hold, hold.status)
-            written += 1
-        except Exception:
-            logger.exception("reconcile: closing stray hold failed hold=%s", hold.uid)
-
-    # 2. Active holds without rows.
-    recorded = await ledger.get_hold_remaining(list(active_by_uid))
-    for hold in active:
-        if hold.uid in recorded:
-            continue
-        try:
-            if hold.is_expired():
-                hold.status = HoldStatus.EXPIRED
-                await hold.save()
-                continue
-            async with _lock(hold):
-                if hold.uid in await ledger.get_hold_remaining([hold.uid]):
-                    continue
-                await _write_hold_row(hold, hold.amount, "backfill")
-                written += 1
-        except Exception:
-            logger.exception("reconcile: backfill failed hold=%s", hold.uid)
-
-    # 3. Newest held vs what the active holds reserve, per account.
+    written = await _close_stray_holds({h.uid for h in active})
+    written += await _backfill_missing_rows(active)
     accounts = {Account.of(h) for h in active} | {
         Account(*row) for row in await ledger.get_hold_accounts()
     }
@@ -267,6 +238,46 @@ async def backfill_hold_rows() -> int:
     if written:
         logger.warning("hold reconcile wrote rows count=%s", written)
     return written
+
+
+async def _close_stray_holds(active_uids: set[str]) -> int:
+    """Step 1: a closed hold that still reserves money gets its release row."""
+    open_amounts = await ledger.get_open_hold_amounts()
+    stray = [uid for uid in open_amounts if uid not in active_uids]
+    written = 0
+    for hold in await WalletHold.find({"uid": {"$in": stray}}).to_list():
+        try:
+            await close_hold(hold, hold.status)
+            written += 1
+        except Exception:
+            logger.exception("reconcile: closing stray hold failed hold=%s", hold.uid)
+    return written
+
+
+async def _backfill_missing_rows(active: list[WalletHold]) -> int:
+    """Step 2: an active hold with no ledger row yet gets one."""
+    recorded = await ledger.get_hold_remaining([h.uid for h in active])
+    written = 0
+    for hold in active:
+        if hold.uid in recorded:
+            continue
+        try:
+            written += await _backfill_one(hold)
+        except Exception:
+            logger.exception("reconcile: backfill failed hold=%s", hold.uid)
+    return written
+
+
+async def _backfill_one(hold: WalletHold) -> int:
+    if hold.is_expired():
+        hold.status = HoldStatus.EXPIRED
+        await hold.save()
+        return 0
+    async with _lock(hold):
+        if hold.uid in await ledger.get_hold_remaining([hold.uid]):
+            return 0
+        await _write_hold_row(hold, hold.amount, "backfill")
+        return 1
 
 
 async def _reconcile_account(account: Account) -> int:

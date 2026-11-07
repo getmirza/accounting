@@ -329,8 +329,11 @@ async def test_an_expired_hold_cannot_be_captured(
 async def test_startup_reconcile_repairs_held_lost_by_an_old_version(
     authenticated_client: httpx.AsyncClient, wallet: str, other_wallet: str
 ) -> None:
-    """Review finding 3: a transfer row written without `held` (old code after a
-    rollback) is corrected by the startup reconcile."""
+    """
+    Review finding 3: the startup reconcile repairs held lost by old code.
+
+    After a rollback the old code wrote transfer rows without `held`.
+    """
     from apps.hold.ledger import backfill_hold_rows
 
     await _hold(authenticated_client, wallet, "300")
