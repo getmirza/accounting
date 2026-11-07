@@ -381,7 +381,10 @@ async def _held_matches_holds(wallet_id: str) -> bool:
 
     states = await repository.get_latest_states_for_wallets([wallet_id])
     _balance, held = states[wallet_id][CURRENCY]
-    holds = await WalletHold.find({"wallet_id": wallet_id, "status": "active"}).to_list()
+    holds = await WalletHold.find({
+        "wallet_id": wallet_id,
+        "status": "active",
+    }).to_list()
     remaining = await repository.get_hold_remaining([h.uid for h in holds])
     return held == sum(remaining.values(), Decimal(0))
 
