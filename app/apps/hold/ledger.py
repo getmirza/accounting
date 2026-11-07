@@ -55,7 +55,9 @@ class Account:
     @classmethod
     def of(cls, hold: WalletHold) -> "Account":
         """Return the account a hold reserves money in."""
-        return cls(hold.tenant_id, hold.workspace_id, hold.wallet_id, str(hold.currency))
+        return cls(
+            hold.tenant_id, hold.workspace_id, hold.wallet_id, str(hold.currency)
+        )
 
 
 async def _state(wallet_id: str, currency: str) -> tuple[Decimal, Decimal]:
@@ -300,7 +302,9 @@ async def _reconcile_account(account: Account) -> int:
             held,
             should_be,
         )
-        await _write_row(account, hold_id=None, change=should_be - held, reason="reconcile")
+        await _write_row(
+            account, hold_id=None, change=should_be - held, reason="reconcile"
+        )
         return 1
 
 

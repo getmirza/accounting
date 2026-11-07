@@ -265,7 +265,11 @@ async def _propose(client: httpx.AsyncClient, participants: list[dict]) -> dict:
     amount = sum(Decimal(p["amount"]) for p in participants if Decimal(p["amount"]) > 0)
     response = await client.post(
         "/proposals",
-        json={"amount": str(amount), "currency": CURRENCY, "participants": participants},
+        json={
+            "amount": str(amount),
+            "currency": CURRENCY,
+            "participants": participants,
+        },
     )
     return response.json()
 
