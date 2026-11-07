@@ -81,19 +81,23 @@ def w4(create_wallets: tuple[str, str, str, str]) -> str:
 
 
 async def _create_hold(wallet_id: str, amount: Decimal, currency: str) -> WalletHold:
-    """Create an active hold directly on a wallet via the model."""
+    """Place an active hold on a wallet (through the ledger, as the API does)."""
     wallet = await Wallet.find_one({"uid": wallet_id})
     if wallet is None:
         raise WalletNotFoundError(wallet_id)
-    return await WalletHold(
-        workspace_id=wallet.workspace_id,
-        tenant_id=wallet.tenant_id,
-        wallet_id=wallet_id,
-        currency=currency,
-        amount=amount,
-        expires_at=None,
-        status=HoldStatus.ACTIVE,
-    ).save()
+    from apps.hold.ledger import place_hold
+
+    return await place_hold(
+        WalletHold(
+            workspace_id=wallet.workspace_id,
+            tenant_id=wallet.tenant_id,
+            wallet_id=wallet_id,
+            currency=currency,
+            amount=amount,
+            expires_at=None,
+            status=HoldStatus.ACTIVE,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
