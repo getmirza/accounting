@@ -49,8 +49,8 @@ class WalletHoldSchema(WalletHoldCreateSchema, TenantWorkspaceEntitySchema):
         """Validate and normalize amount."""
         return bsontools.decimal_amount(value)
 
-    def is_expired(self) -> bool:
-        """Check if the hold has expired."""
+    def is_expired(self, now: datetime | None = None) -> bool:
+        """Check if the hold has expired (at `now`, default the current time)."""
 
         def ensure_aware(dt: datetime) -> datetime:
             """Ensure datetime is timezone-aware."""
@@ -59,7 +59,7 @@ class WalletHoldSchema(WalletHoldCreateSchema, TenantWorkspaceEntitySchema):
             return dt
 
         return (
-            ensure_aware(self.expires_at) < datetime.now(timezone.tz)
+            ensure_aware(self.expires_at) < (now or datetime.now(timezone.tz))
             if self.expires_at
             else False
         )

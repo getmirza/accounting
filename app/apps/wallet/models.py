@@ -166,6 +166,7 @@ class Wallet(schemas.WalletSchema, TenantWorkspaceEntity):
             uid_in=wallet_ids,
             tenant_id=tenant_id,
             exclude_hold_ids=exclude_hold_ids,
+            limit=max(len(wallet_ids), 1),
         )
 
     @classmethod

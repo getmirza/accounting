@@ -1,5 +1,6 @@
 """Hold models for wallet holds."""
 
+from datetime import datetime
 from decimal import Decimal
 from typing import ClassVar
 
@@ -37,7 +38,9 @@ class WalletHold(schemas.WalletHoldSchema, TenantWorkspaceEntity):
         self.amount -= amount
         await self.save()
 
-    def can_be_captured_by(self, wallet_id: str, currency: object) -> bool:
+    def can_be_captured_by(
+        self, wallet_id: str, currency: object, *, now: datetime | None = None
+    ) -> bool:
         """
         Whether a transfer participant on this wallet and currency may use it.
 
@@ -47,7 +50,7 @@ class WalletHold(schemas.WalletHoldSchema, TenantWorkspaceEntity):
         """
         return (
             self.status == schemas.HoldStatus.ACTIVE
-            and not self.is_expired()
+            and not self.is_expired(now)
             and self.wallet_id == wallet_id
             and str(self.currency) == str(currency)
         )

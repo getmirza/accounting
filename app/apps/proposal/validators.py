@@ -1,5 +1,6 @@
 """Shared validation helpers used by proposal and compound_proposal services."""
 
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from fastapi_mongo_base.errors import NotFoundError
@@ -11,6 +12,7 @@ from apps.wallet.models import Wallet
 from apps.wallet.schemas import WalletBalanceType, WalletDetailSchema
 from core.enums import Currency
 from core.exceptions import (
+    HoldReleaseError,
     InsufficientNegativeBalanceError,
     InsufficientPositiveBalanceError,
     InvalidParticipantError,
@@ -50,23 +52,24 @@ async def get_participant_wallets(
     tenant_id: str,
     currency: str = "IRR",
 ) -> list[ParticipantWallet]:
-    """Get wallet details for all participants."""
-    wallet_ids = [p.wallet_id for p in participants]
-    wallets, holds = await Wallet.get_multiple_wallets_detail_with_holds(
-        wallet_ids=wallet_ids,
-        tenant_id=tenant_id,
-        exclude_hold_ids={p.wallet_id: p.hold_id for p in participants if p.hold_id},
-    )
+    """
+    Prepare each participant's wallet, ledger numbers and captured hold.
 
+    Which hold each line captures is decided here, once, at one moment, and
+    every later step (the available check, the row's `held`) uses that
+    decision. Numbers come straight from the newest ledger row:
+    `held` is everything held on the wallet, and a line that captures a hold
+    may also spend what that hold still reserves. A named hold that cannot
+    be captured (missing, closed, expired, another wallet's or currency's, or
+    named twice) is refused, never silently ignored.
+    """
     from apps.transaction.repository import get_hold_remaining
 
+    wallet_ids = sorted({p.wallet_id for p in participants})
+    wallets, _total = await Wallet.get_multiple_wallets_detail(
+        wallet_ids=wallet_ids, tenant_id=tenant_id
+    )
     wallet_dict = {w.uid: w for w in wallets}
-    hold_dict = {h.uid: h for h in holds}
-    remaining = await get_hold_remaining(list(hold_dict))
-
-    # Ensure every participant's wallet was found. A missing wallet means the
-    # wallet_id is invalid, belongs to another tenant, or was deleted — raise a
-    # clear error instead of a cryptic KeyError.
     missing_wallet_ids = [
         p.wallet_id for p in participants if p.wallet_id not in wallet_dict
     ]
@@ -81,61 +84,46 @@ async def get_participant_wallets(
             },
         )
 
-    return [
-        ParticipantWallet(
-            amount=p.amount,
-            label=p.label,
-            wallet=wallet_dict[p.wallet_id],
-            total=(
-                wallet_dict[p.wallet_id].balance.get(currency).total
-                if wallet_dict[p.wallet_id].balance.get(currency)
-                else Decimal(0)
-            ),
-            available=(
-                wallet_dict[p.wallet_id].balance.get(currency).available
-                if wallet_dict[p.wallet_id].balance.get(currency)
-                else Decimal(0)
-            ),
-            hold=_hold_for(p, hold_dict, currency),
-            currency=currency,
-            held=_raw_held(wallet_dict[p.wallet_id], p, hold_dict, remaining, currency),
-            hold_remaining=_remaining_for(p, hold_dict, remaining, currency),
+    hold_ids = [p.hold_id for p in participants if p.hold_id]
+    holds = (
+        {h.uid: h for h in await WalletHold.find({"uid": {"$in": hold_ids}}).to_list()}
+        if hold_ids
+        else {}
+    )
+    remaining = await get_hold_remaining(list(holds))
+    now = datetime.now(UTC)
+
+    prepared: list[ParticipantWallet] = []
+    seen: set[str] = set()
+    for p in participants:
+        balance = wallet_dict[p.wallet_id].balance.get(currency)
+        total = balance.total if balance else Decimal(0)
+        held = balance.held if balance else Decimal(0)
+        hold, hold_remaining = None, Decimal(0)
+        if p.hold_id:
+            hold = holds.get(p.hold_id)
+            if (
+                hold is None
+                or p.hold_id in seen
+                or not hold.can_be_captured_by(p.wallet_id, currency, now=now)
+            ):
+                raise HoldReleaseError(p.hold_id, "a hold this line cannot capture")
+            seen.add(p.hold_id)
+            hold_remaining = remaining.get(hold.uid, Decimal(0))
+        prepared.append(
+            ParticipantWallet(
+                amount=p.amount,
+                label=p.label,
+                wallet=wallet_dict[p.wallet_id],
+                total=total,
+                available=total - held + hold_remaining,
+                hold=hold,
+                currency=currency,
+                held=held,
+                hold_remaining=hold_remaining,
+            )
         )
-        for p in participants
-    ]
-
-
-def _hold_for(
-    p: Participant, holds: dict[str, WalletHold], currency: str
-) -> WalletHold | None:
-    """Return the active hold this participant captures in this currency, if any."""
-    hold = holds.get(p.hold_id) if p.hold_id else None
-    if hold is None or not hold.can_be_captured_by(p.wallet_id, currency):
-        return None
-    return hold
-
-
-def _remaining_for(
-    p: Participant,
-    holds: dict[str, WalletHold],
-    remaining: dict[str, Decimal],
-    currency: str,
-) -> Decimal:
-    hold = _hold_for(p, holds, currency)
-    return remaining.get(hold.uid, Decimal(0)) if hold else Decimal(0)
-
-
-def _raw_held(
-    wallet: WalletDetailSchema,
-    p: Participant,
-    holds: dict[str, WalletHold],
-    remaining: dict[str, Decimal],
-    currency: str,
-) -> Decimal:
-    """Held on the newest row; the wallet detail left the captured hold out."""
-    balance = wallet.balance.get(currency)
-    shown = balance.held if balance else Decimal(0)
-    return shown + _remaining_for(p, holds, remaining, currency)
+    return prepared
 
 
 def validate_wallets(
