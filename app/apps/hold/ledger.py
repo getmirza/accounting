@@ -291,10 +291,19 @@ async def _reconcile_account(account: Account) -> int:
             "currency": account.currency,
         }).to_list()
         remaining = await ledger.get_hold_remaining([h.uid for h in holds])
+        written = 0
+        for hold in holds:
+            # An older version may have captured part of a hold (lowering the
+            # document) without a ledger row; never reserve more than it says.
+            extra = remaining.get(hold.uid, Decimal(0)) - Decimal(hold.amount)
+            if extra > 0:
+                await _write_hold_row(hold, -extra, "reconcile")
+                remaining[hold.uid] -= extra
+                written += 1
         should_be = sum(remaining.values(), Decimal(0))
         _balance, held = await _state(account.wallet_id, account.currency)
         if held == should_be:
-            return 0
+            return written
         logger.error(
             "held mismatch wallet=%s currency=%s ledger=%s holds=%s; correcting",
             account.wallet_id,
@@ -305,7 +314,7 @@ async def _reconcile_account(account: Account) -> int:
         await _write_row(
             account, hold_id=None, change=should_be - held, reason="reconcile"
         )
-        return 1
+        return written + 1
 
 
 async def run_hold_sweeper(stop: asyncio.Event) -> None:

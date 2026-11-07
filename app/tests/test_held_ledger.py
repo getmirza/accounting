@@ -14,6 +14,7 @@ from decimal import Decimal
 import httpx
 import pytest
 import pytest_asyncio
+from bson.decimal128 import Decimal128
 from sqlalchemy import select
 
 from apps.hold.models import WalletHold
@@ -448,4 +449,22 @@ async def test_hold_expiring_during_a_transfer_keeps_held_right(
         ],
     )
     monkeypatch.undo()
+    assert await _held_matches_holds(wallet)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_trims_a_hold_an_old_version_partly_captured(
+    authenticated_client: httpx.AsyncClient, wallet: str
+) -> None:
+    """Second review, low: never reserve more than the hold document says."""
+    from apps.hold.ledger import backfill_hold_rows
+
+    hold = (await _hold(authenticated_client, wallet, "300")).json()
+    # The old code lowered the document on a partial capture, no ledger row.
+    await WalletHold.get_pymongo_collection().update_one(
+        {"uid": hold["uid"]}, {"$set": {"amount": Decimal128("100")}}
+    )
+    await backfill_hold_rows()
+    held, _available = await _balance(authenticated_client, wallet)
+    assert held == Decimal(100)
     assert await _held_matches_holds(wallet)
