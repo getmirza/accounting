@@ -16,6 +16,7 @@ the ledger is the truth for amounts.
 import asyncio
 import contextlib
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -42,30 +43,51 @@ CLOSED_STATUSES = frozenset({
 })
 
 
+@dataclass(frozen=True, slots=True)
+class Account:
+    """One (wallet, currency) of one tenant: the unit holds are counted in."""
+
+    tenant_id: str
+    workspace_id: str | None
+    wallet_id: str
+    currency: str
+
+    @classmethod
+    def of(cls, hold: WalletHold) -> "Account":
+        return cls(hold.tenant_id, hold.workspace_id, hold.wallet_id, str(hold.currency))
+
+
 async def _state(wallet_id: str, currency: str) -> tuple[Decimal, Decimal]:
     """(balance, held) of one account from its newest ledger row."""
     states = await ledger.get_latest_states_for_wallets([wallet_id])
     return states.get(wallet_id, {}).get(str(currency), (Decimal(0), Decimal(0)))
 
 
-async def _write_hold_row(hold: WalletHold, change: Decimal, reason: str) -> None:
-    """Write one hold row; the caller holds the account lock."""
-    balance, held = await _state(hold.wallet_id, hold.currency)
+async def _write_row(
+    account: "Account",
+    *,
+    hold_id: str | None,
+    change: Decimal,
+    reason: str,
+    description: str | None = None,
+) -> None:
+    """Write one hold-kind row; the caller holds the account lock."""
+    balance, held = await _state(account.wallet_id, account.currency)
     async with async_session() as session, session.begin():
-        latest = await Transaction.get_latest_transaction(hold.tenant_id)
+        latest = await Transaction.get_latest_transaction(account.tenant_id)
         previous_chain = latest.chain_sig if latest else ""
         data = TransactionData(
-            tenant_id=hold.tenant_id,
-            workspace_id=hold.workspace_id,
-            proposal_id=hold.uid,
-            wallet_id=hold.wallet_id,
+            tenant_id=account.tenant_id,
+            workspace_id=account.workspace_id,
+            proposal_id=hold_id or f"hold-{reason}",
+            wallet_id=account.wallet_id,
             amount=Decimal(0),
-            currency=str(hold.currency),
+            currency=account.currency,
             balance=balance,
             label=f"hold:{reason}",
-            description=hold.description,
+            description=description,
             kind=HOLD_KIND,
-            hold_id=hold.uid,
+            hold_id=hold_id,
             held_change=change,
             held=(held + change).normalize(),
         )
@@ -78,11 +100,23 @@ async def _write_hold_row(hold: WalletHold, change: Decimal, reason: str) -> Non
             Transaction(**row.model_dump(exclude={"note", "created_at", "updated_at"}))
         )
     logger.info(
-        "hold row hold=%s wallet=%s change=%s reason=%s",
-        hold.uid,
-        hold.wallet_id,
+        "hold row hold=%s wallet=%s currency=%s change=%s reason=%s",
+        hold_id,
+        account.wallet_id,
+        account.currency,
         change,
         reason,
+    )
+
+
+async def _write_hold_row(hold: WalletHold, change: Decimal, reason: str) -> None:
+    """Write one row for a hold; the caller holds the account lock."""
+    await _write_row(
+        Account.of(hold),
+        hold_id=hold.uid,
+        change=change,
+        reason=reason,
+        description=hold.description,
     )
 
 
@@ -143,6 +177,9 @@ async def close_hold(hold: WalletHold, status: HoldStatus) -> WalletHold:
     Safe to repeat: a second call finds nothing remaining and writes no row.
     """
     async with _lock(hold):
+        # Re-read under the lock: a capture may have changed the document
+        # since the caller loaded it, and saving the old copy would undo that.
+        hold = await WalletHold.find_one({"uid": hold.uid}) or hold
         remaining = (await ledger.get_hold_remaining([hold.uid])).get(
             hold.uid, Decimal(0)
         )
@@ -172,30 +209,88 @@ async def expire_due_holds(now: datetime | None = None) -> int:
 
 async def backfill_hold_rows() -> int:
     """
-    Give every active hold made before this change its ledger row, once.
+    Make the ledger's held amounts match the active holds. Safe to repeat.
 
-    Holds that already have rows are skipped, so running it again is safe.
-    An "active" hold whose expiry has passed is closed instead.
+    Run at startup, before serving. Three steps:
+    1. A hold closed outside this code (e.g. by an older version after a
+       rollback) that still reserves money in the ledger gets its release row.
+    2. An active hold with no ledger row yet (made before this change) gets
+       its row; an "active" hold already past its expiry is closed instead.
+    3. Each account's newest `held` is compared with the sum of what its
+       active holds still reserve; any gap (e.g. transfer rows an older
+       version wrote without `held`) gets one correction row.
+    Returns the number of rows written. A failure on one hold is logged and
+    the rest continue; a failure of the whole pass raises, so the service
+    does not start with held amounts it could not check.
     """
-    now = datetime.now(UTC)
-    active = await WalletHold.find({"status": HoldStatus.ACTIVE}).to_list()
-    recorded = await ledger.get_hold_remaining([h.uid for h in active])
     written = 0
+    active = await WalletHold.find({"status": HoldStatus.ACTIVE}).to_list()
+    active_by_uid = {h.uid: h for h in active}
+
+    # 1. Closed holds still reserving money.
+    open_amounts = await ledger.get_open_hold_amounts()
+    stray = [uid for uid in open_amounts if uid not in active_by_uid]
+    for hold in await WalletHold.find({"uid": {"$in": stray}}).to_list():
+        try:
+            await close_hold(hold, hold.status)
+            written += 1
+        except Exception:
+            logger.exception("reconcile: closing stray hold failed hold=%s", hold.uid)
+
+    # 2. Active holds without rows.
+    recorded = await ledger.get_hold_remaining(list(active_by_uid))
     for hold in active:
         if hold.uid in recorded:
             continue
-        if hold.is_expired():
-            hold.status = HoldStatus.EXPIRED
-            await hold.save()
-            continue
-        async with _lock(hold):
-            if hold.uid in await ledger.get_hold_remaining([hold.uid]):
+        try:
+            if hold.is_expired():
+                hold.status = HoldStatus.EXPIRED
+                await hold.save()
                 continue
-            await _write_hold_row(hold, hold.amount, "backfill")
-            written += 1
+            async with _lock(hold):
+                if hold.uid in await ledger.get_hold_remaining([hold.uid]):
+                    continue
+                await _write_hold_row(hold, hold.amount, "backfill")
+                written += 1
+        except Exception:
+            logger.exception("reconcile: backfill failed hold=%s", hold.uid)
+
+    # 3. Newest held vs what the active holds reserve, per account.
+    accounts = {Account.of(h) for h in active} | {
+        Account(*row) for row in await ledger.get_hold_accounts()
+    }
+    for account in accounts:
+        try:
+            written += await _reconcile_account(account)
+        except Exception:
+            logger.exception("reconcile: account failed wallet=%s", account.wallet_id)
     if written:
-        logger.info("backfilled hold rows count=%s at=%s", written, now.isoformat())
+        logger.warning("hold reconcile wrote rows count=%s", written)
     return written
+
+
+async def _reconcile_account(account: Account) -> int:
+    """Correct one account's newest `held` to what its active holds reserve."""
+    async with lock_keys(account_lock_keys([(account.wallet_id, account.currency)])):
+        holds = await WalletHold.find({
+            "status": HoldStatus.ACTIVE,
+            "wallet_id": account.wallet_id,
+            "currency": account.currency,
+        }).to_list()
+        remaining = await ledger.get_hold_remaining([h.uid for h in holds])
+        should_be = sum(remaining.values(), Decimal(0))
+        _balance, held = await _state(account.wallet_id, account.currency)
+        if held == should_be:
+            return 0
+        logger.error(
+            "held mismatch wallet=%s currency=%s ledger=%s holds=%s; correcting",
+            account.wallet_id,
+            account.currency,
+            held,
+            should_be,
+        )
+        await _write_row(account, hold_id=None, change=should_be - held, reason="reconcile")
+        return 1
 
 
 async def run_hold_sweeper(stop: asyncio.Event) -> None:

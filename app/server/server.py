@@ -1,7 +1,6 @@
 """FastAPI server application setup."""
 
 import asyncio
-import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -29,12 +28,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with app_factory.lifespan(
         app=app, init_functions=[db.init_db], settings=settings
     ):
-        # Before serving: give holds made before held moved to the ledger
-        # their rows, so no read undercounts what is held. Safe to repeat.
-        try:
-            await backfill_hold_rows()
-        except Exception:
-            logging.exception("hold backfill failed; held amounts may be low")
+        # Before serving: make held amounts in the ledger match the active
+        # holds (rows for old holds, corrections after a rollback). Safe to
+        # repeat. If the whole pass fails the service does not start, rather
+        # than serve with held amounts it could not check; errors on single
+        # holds are logged and do not block startup.
+        await backfill_hold_rows()
         stop = asyncio.Event()
         sweeper = asyncio.create_task(run_hold_sweeper(stop))
         mark_lifespan_startup_complete()

@@ -127,19 +127,27 @@ async def _balances(
         ledger.get_latest_states_for_wallets(wallet_ids),
         ledger.get_hold_remaining(list((exclude_hold_ids or {}).values())),
     )
+    # Keyed by the wallet that named the hold, and only used when the hold
+    # belongs to that same wallet (see WalletHold.can_be_captured_by): naming
+    # another wallet's hold must never unlock that wallet's money.
     excluded_holds: dict[str, WalletHold] = {}
     if exclude_hold_ids:
         holds = await WalletHold.find({
             "uid": {"$in": list(exclude_hold_ids.values())}
         }).to_list()
-        excluded_holds = {h.wallet_id: h for h in holds}
+        by_uid = {h.uid: h for h in holds}
+        excluded_holds = {
+            wallet_id: by_uid[hold_id]
+            for wallet_id, hold_id in exclude_hold_ids.items()
+            if hold_id in by_uid
+        }
 
     result: dict[str, dict[str, BalanceSchema]] = {}
     for wallet_id, by_currency in states.items():
         hold = excluded_holds.get(wallet_id)
         result[wallet_id] = {}
         for currency, (total, held) in by_currency.items():
-            if hold is not None and str(hold.currency) == currency:
+            if hold is not None and hold.can_be_captured_by(wallet_id, currency):
                 held -= remaining.get(hold.uid, Decimal(0))
             result[wallet_id][currency] = BalanceSchema(
                 currency=currency,

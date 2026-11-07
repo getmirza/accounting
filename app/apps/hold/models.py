@@ -36,3 +36,18 @@ class WalletHold(schemas.WalletHoldSchema, TenantWorkspaceEntity):
 
         self.amount -= amount
         await self.save()
+
+    def can_be_captured_by(self, wallet_id: str, currency: object) -> bool:
+        """
+        Whether a transfer participant on this wallet and currency may use it.
+
+        Only an active, unexpired hold on the participant's own wallet and in
+        the transfer's currency frees its amount; anything else is ignored,
+        so naming another wallet's hold can never unlock that wallet's money.
+        """
+        return (
+            self.status == schemas.HoldStatus.ACTIVE
+            and not self.is_expired()
+            and self.wallet_id == wallet_id
+            and str(self.currency) == str(currency)
+        )

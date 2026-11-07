@@ -110,11 +110,7 @@ def _hold_for(
 ) -> WalletHold | None:
     """Return the active hold this participant captures in this currency, if any."""
     hold = holds.get(p.hold_id) if p.hold_id else None
-    if (
-        hold is None
-        or hold.wallet_id != p.wallet_id
-        or str(hold.currency) != str(currency)
-    ):
+    if hold is None or not hold.can_be_captured_by(p.wallet_id, currency):
         return None
     return hold
 

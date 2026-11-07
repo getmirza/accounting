@@ -2,52 +2,11 @@
 
 from decimal import Decimal
 
-from fastapi_mongo_base.errors import PaymentRequiredError
-
 from apps.wallet.models import Wallet
 from core.enums import StatusEnum
 
 from . import repository
 from .models import WalletHold
-from .schemas import WalletHoldCreateSchema
-
-
-async def create_hold(
-    data: WalletHoldCreateSchema,
-    tenant_id: str,
-    wallet_id: str,
-    workspace_id: str,
-    wallet: Wallet,
-) -> WalletHold:
-    """Create a new wallet hold."""
-    balance = await wallet.get_balance(data.currency)
-    held_amount = await wallet.get_held_amount(data.currency)
-    if balance.get(data.currency, 0) - held_amount < data.amount:
-        raise PaymentRequiredError(
-            error_code="insufficient_balance",
-            detail=(
-                f"Wallet {wallet_id} has insufficient balance. "
-                f"Needed {data.amount} {data.currency}. "
-                f"Available {balance.get(data.currency, 0)} {data.currency}."
-            ),
-            message={
-                "en": (
-                    f"Wallet {wallet_id} has insufficient balance. "
-                    f"Needed {data.amount} {data.currency}. "
-                    f"Available {balance.get(data.currency, 0)} {data.currency}"
-                ),
-                "fa": "موجودی کیف پول کافی نیست.",
-            },
-        )
-
-    return await WalletHold.create_item(
-        {
-            **data.model_dump(),
-            "tenant_id": tenant_id,
-            "wallet_id": wallet_id,
-            "workspace_id": workspace_id,
-        },
-    )
 
 
 async def get_holds(

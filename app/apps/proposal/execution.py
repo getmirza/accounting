@@ -157,10 +157,16 @@ def check_hold_captures(participants: Iterable[ParticipantWallet]) -> None:
 
     A capture must be a debit no larger than what the hold still reserves in
     the ledger. A credit "into" a hold would grow it without a balance check.
+    A hold may be named only once per transfer (across all legs): two
+    captures of one hold would each pass alone and together overdraw it.
     """
+    captured: set[str] = set()
     for participant in participants:
         if participant.hold is None:
             continue
+        if participant.hold.uid in captured:
+            raise HoldReleaseError(str(participant.hold_remaining), "captured twice")
+        captured.add(participant.hold.uid)
         if participant.amount >= 0 or -participant.amount > participant.hold_remaining:
             raise HoldReleaseError(
                 str(participant.hold_remaining), str(-participant.amount)

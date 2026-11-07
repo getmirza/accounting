@@ -162,3 +162,33 @@ async def get_hold_remaining(hold_ids: list[str]) -> dict[str, Decimal]:
         )
         result = await session.execute(query)
         return {hold_id: Decimal(total or 0) for hold_id, total in result}
+
+
+async def get_open_hold_amounts() -> dict[str, Decimal]:
+    """Every hold that still reserves money in the ledger, with its amount."""
+    async with async_session() as session:
+        query = (
+            select(Transaction.hold_id, func.sum(Transaction.held_change))
+            .where(Transaction.hold_id.is_not(None))
+            .group_by(Transaction.hold_id)
+            .having(func.sum(Transaction.held_change) != 0)
+        )
+        result = await session.execute(query)
+        return {hold_id: Decimal(total) for hold_id, total in result}
+
+
+async def get_hold_accounts() -> list[tuple[str, str | None, str, str]]:
+    """(tenant, workspace, wallet, currency) of every account with hold rows."""
+    async with async_session() as session:
+        query = (
+            select(
+                Transaction.tenant_id,
+                Transaction.workspace_id,
+                Transaction.wallet_id,
+                Transaction.currency,
+            )
+            .where(Transaction.kind == "hold")
+            .distinct()
+        )
+        result = await session.execute(query)
+        return [tuple(row) for row in result]
